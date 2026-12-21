@@ -1,0 +1,16 @@
+# Node / Next.js
+node_modules/
+web/.next/
+web/out/
+web/.env*
+
+# Python / Collector
+collector/venv/
+collector/__pycache__/
+collector/build/
+collector/dist/
+collector/*.spec
+
+# OS
+.DS_Store
+Thumbs.db
