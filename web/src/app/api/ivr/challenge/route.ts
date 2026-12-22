@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { createPendingIvrSession, getPendingIvrSession } from '@/lib/auth';
-import { pickChallengePhrase } from '@/lib/ivrVoiceVerify';
+import { pickCybercupPhrase } from '@/lib/cybercupVoice';
 
 export async function POST() {
   const pendingUser = await getPendingIvrSession();
@@ -11,7 +11,7 @@ export async function POST() {
     );
   }
 
-  const nextPhrase = pickChallengePhrase(pendingUser.ivrPhrase);
+  const nextPhrase = pickCybercupPhrase(pendingUser.ivrPhrase);
   await createPendingIvrSession(
     {
       id: pendingUser.id,

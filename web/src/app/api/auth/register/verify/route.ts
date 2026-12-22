@@ -2,22 +2,11 @@ import { NextResponse } from 'next/server';
 import { verifyRegistrationResponse } from '@simplewebauthn/server';
 import { supabaseAdmin } from '@/lib/supabase';
 import { createSession, getWebAuthnConfig } from '@/lib/auth';
-import {
-  buildUserVoiceModelFromCsv,
-  type AcousticSignature,
-  type VoiceModelConfig,
-} from '@/lib/ivrVoiceVerify';
+import { isValidBiometricProfile, type BiometricProfile } from '@/lib/cybercupVoice';
 
 export async function POST(request: Request) {
   try {
-    const {
-      username,
-      credential,
-      ivrEnabled,
-      ivrCsvText,
-      ivrFileName,
-      ivrAcousticProfile,
-    } = await request.json();
+    const { username, credential, ivrEnabled, voiceprint } = await request.json();
     const cleanUsername = username?.trim().toLowerCase();
 
     const { data: user } = await supabaseAdmin
@@ -27,50 +16,21 @@ export async function POST(request: Request) {
       .single();
 
     if (!user || !user.current_challenge) {
-      return NextResponse.json({ error: 'No active registration challenge found.' }, { status: 400 });
+      return NextResponse.json(
+        { error: 'No active registration challenge found.' },
+        { status: 400 }
+      );
     }
 
-    let voiceModel: VoiceModelConfig | null = null;
+    let validProfile: BiometricProfile | null = null;
     if (ivrEnabled) {
-      if (typeof ivrCsvText !== 'string' || !ivrCsvText.trim()) {
+      if (!isValidBiometricProfile(voiceprint)) {
         return NextResponse.json(
-          { error: 'Please upload a valid voice dataset CSV to enable IVR.' },
+          { error: 'Please record your 3.5-second baseline voiceprint before enrolling.' },
           { status: 400 }
         );
       }
-
-      const validAcoustic: AcousticSignature | null =
-        ivrAcousticProfile &&
-        Array.isArray(ivrAcousticProfile.mfcc) &&
-        ivrAcousticProfile.mfcc.length === 12 &&
-        Array.isArray(ivrAcousticProfile.formantDiffs) &&
-        ivrAcousticProfile.formantDiffs.length === 15
-          ? (ivrAcousticProfile as AcousticSignature)
-          : null;
-
-      if (!validAcoustic) {
-        return NextResponse.json(
-          {
-            error:
-              'A 3-second live vocal-tract voiceprint is required when IVR login is enabled.',
-          },
-          { status: 400 }
-        );
-      }
-
-      try {
-        voiceModel = buildUserVoiceModelFromCsv(
-          ivrCsvText,
-          user.full_name,
-          typeof ivrFileName === 'string' && ivrFileName.trim()
-            ? ivrFileName.trim()
-            : 'voice_dataset.csv',
-          validAcoustic
-        );
-      } catch (csvErr) {
-        const msg = csvErr instanceof Error ? csvErr.message : 'Invalid voice dataset CSV.';
-        return NextResponse.json({ error: msg }, { status: 400 });
-      }
+      validProfile = voiceprint;
     }
 
     const { rpID, origin } = getWebAuthnConfig(request);
@@ -104,7 +64,7 @@ export async function POST(request: Request) {
       .update({
         current_challenge: null,
         ivr_enabled: Boolean(ivrEnabled),
-        ivr_voice_model: ivrEnabled ? voiceModel : null,
+        ivr_voice_model: ivrEnabled ? validProfile : null,
       })
       .eq('id', user.id);
 
@@ -120,7 +80,6 @@ export async function POST(request: Request) {
     return NextResponse.json({
       verified: true,
       ivrLinked: Boolean(ivrEnabled),
-      timbreEnrolled: Boolean(voiceModel?.acousticProfile),
       user,
     });
   } catch (err: unknown) {

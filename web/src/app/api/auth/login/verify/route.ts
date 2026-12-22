@@ -7,12 +7,7 @@ import {
   createSession,
   getWebAuthnConfig,
 } from '@/lib/auth';
-import {
-  getModelSummary,
-  pickChallengePhrase,
-  VOICE_MODEL,
-  type VoiceModelConfig,
-} from '@/lib/ivrVoiceVerify';
+import { isValidBiometricProfile, pickCybercupPhrase } from '@/lib/cybercupVoice';
 
 export async function POST(request: Request) {
   try {
@@ -78,17 +73,19 @@ export async function POST(request: Request) {
     };
 
     if (user.ivr_enabled) {
-      const challengePhrase = pickChallengePhrase();
+      const challengePhrase = pickCybercupPhrase();
       await clearSession();
       await createPendingIvrSession(sessionUser, challengePhrase);
 
-      const userModel = (user.ivr_voice_model as VoiceModelConfig | null) || VOICE_MODEL;
+      const enrolled = isValidBiometricProfile(user.ivr_voice_model)
+        ? { f0: user.ivr_voice_model.f0, centroid: user.ivr_voice_model.centroid }
+        : null;
 
       return NextResponse.json({
         verified: true,
         requiresIvr: true,
         challengePhrase,
-        ivrModelInfo: getModelSummary(userModel),
+        enrolledSummary: enrolled,
         user,
       });
     }
