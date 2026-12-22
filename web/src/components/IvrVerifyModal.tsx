@@ -11,6 +11,7 @@ import {
   XCircle,
   Loader2,
   AudioWaveform,
+  RefreshCw,
 } from 'lucide-react';
 import {
   aggregateAcousticSignature,
@@ -25,11 +26,32 @@ import {
   type VoiceFrameInput,
 } from '@/lib/ivrVoiceVerify';
 
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+interface SpeechRecognitionResultLike {
+  0: SpeechRecognitionAlternativeLike;
+}
+interface SpeechRecognitionEventLike {
+  results: ArrayLike<SpeechRecognitionResultLike>;
+}
+interface SpeechRecognitionLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((e: SpeechRecognitionEventLike) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
 interface IvrVerifyModalProps {
   open: boolean;
   onClose: () => void;
   caseId?: string;
   loginGate?: boolean;
+  challengePhrase?: string;
   modelInfo?: IvrModelSummary | null;
   onVerified?: (result: IvrVerificationResult) => void;
 }
@@ -47,6 +69,7 @@ export default function IvrVerifyModal({
   onClose,
   caseId,
   loginGate = false,
+  challengePhrase = 'SOLAR RIVER',
   modelInfo,
   onVerified,
 }: IvrVerifyModalProps) {
@@ -54,6 +77,10 @@ export default function IvrVerifyModal({
   const refMinHz = activeModel.acceptedBandHz[0];
   const refMaxHz = activeModel.acceptedBandHz[1];
   const refMedianHz = activeModel.referenceMedianHz;
+
+  const [activePhrase, setActivePhrase] = useState(challengePhrase);
+  const [liveTranscript, setLiveTranscript] = useState('');
+  const [switchingPhrase, setSwitchingPhrase] = useState(false);
 
   const [recording, setRecording] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -67,10 +94,18 @@ export default function IvrVerifyModal({
   const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const rafRef = useRef<number | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const transcriptRef = useRef<string>('');
   const capturedRef = useRef<VoiceFrameInput[]>([]);
   const acousticRef = useRef<AcousticFrameFeatures[]>([]);
 
-  function releaseMicResources() {
+  useEffect(() => {
+    if (challengePhrase) {
+      setActivePhrase(challengePhrase);
+    }
+  }, [challengePhrase]);
+
+  function releaseAudioResources() {
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
@@ -85,23 +120,58 @@ export default function IvrVerifyModal({
     }
   }
 
-  function stopMic() {
-    releaseMicResources();
+  function stopRecognitionOnly() {
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore if already stopped
+      }
+      recognitionRef.current = null;
+    }
+  }
+
+  function stopAll() {
+    releaseAudioResources();
+    stopRecognitionOnly();
     setRecording(false);
   }
 
   useEffect(() => {
     if (!open) {
-      releaseMicResources();
+      releaseAudioResources();
+      stopRecognitionOnly();
     }
-    return () => releaseMicResources();
+    return () => {
+      releaseAudioResources();
+      stopRecognitionOnly();
+    };
   }, [open]);
 
   if (!open) return null;
 
+  async function handleSwitchPhrase() {
+    if (!loginGate || recording || busy) return;
+    setSwitchingPhrase(true);
+    setError(null);
+    setResult(null);
+    setLiveTranscript('');
+    try {
+      const res = await fetch('/api/ivr/challenge', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not switch phrase');
+      setActivePhrase(data.phrase);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to switch phrase');
+    } finally {
+      setSwitchingPhrase(false);
+    }
+  }
+
   async function submitVerification(
     frames: VoiceFrameInput[],
-    acousticSignature: AcousticSignature | null
+    acousticSignature: AcousticSignature | null,
+    transcript: string
   ) {
     setBusy(true);
     setError(null);
@@ -116,6 +186,7 @@ export default function IvrVerifyModal({
           caseId,
           loginGate,
           acousticSignature,
+          transcript,
         }),
       });
       const data = await res.json();
@@ -133,6 +204,37 @@ export default function IvrVerifyModal({
     }
   }
 
+  async function finishAndSubmit() {
+    releaseAudioResources();
+    setRecording(false);
+    setProgress(100);
+
+    // Wait briefly for Web Speech API to flush the final spoken word
+    const rec = recognitionRef.current;
+    if (rec) {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        };
+        rec.onend = done;
+        try {
+          rec.stop();
+        } catch {
+          done();
+        }
+        setTimeout(done, 450);
+      });
+      recognitionRef.current = null;
+    }
+
+    const sig = aggregateAcousticSignature(acousticRef.current);
+    await submitVerification(capturedRef.current, sig, transcriptRef.current);
+  }
+
   async function startLiveCapture() {
     setError(null);
     setResult(null);
@@ -140,11 +242,24 @@ export default function IvrVerifyModal({
     setCapturedCount(0);
     setLiveHz(null);
     setLiveClarity(null);
+    setLiveTranscript('');
+    transcriptRef.current = '';
     capturedRef.current = [];
     acousticRef.current = [];
 
     if (!navigator.mediaDevices?.getUserMedia) {
       setError('Microphone API is unavailable in this browser.');
+      return;
+    }
+
+    const win = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecognitionLike;
+      webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+    };
+    const RecognitionCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
+
+    if (!RecognitionCtor) {
+      setError('Speech recognition is not supported in this browser. Please use Chrome or Edge.');
       return;
     }
 
@@ -161,13 +276,43 @@ export default function IvrVerifyModal({
       const audioCtx = new AudioContext();
       audioCtxRef.current = audioCtx;
       const source = audioCtx.createMediaStreamSource(stream);
+
+      // 80 Hz High-Pass Filter strips AC / fan hum for cleaner timbre
+      const hpFilter = audioCtx.createBiquadFilter();
+      hpFilter.type = 'highpass';
+      hpFilter.frequency.value = 80;
+
       const analyser = audioCtx.createAnalyser();
       analyser.fftSize = 4096;
-      source.connect(analyser);
+
+      source.connect(hpFilter);
+      hpFilter.connect(analyser);
+
+      // Start browser speech recognition for spoken phrase check
+      const recognition = new RecognitionCtor();
+      recognition.lang = 'en-US';
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.onresult = (event) => {
+        let combined = '';
+        for (let i = 0; i < event.results.length; i++) {
+          combined += ' ' + event.results[i][0].transcript;
+        }
+        const cleaned = combined.trim();
+        transcriptRef.current = cleaned;
+        setLiveTranscript(cleaned);
+      };
+      recognition.onerror = () => {};
+      recognitionRef.current = recognition;
+      try {
+        recognition.start();
+      } catch {
+        // ignore if already started
+      }
 
       const timeBuf = new Float32Array(analyser.fftSize);
       const freqDbBuf = new Float32Array(analyser.frequencyBinCount);
-      const durationMs = 3200;
+      const durationMs = 3600;
       const startTime = Date.now();
       let lastSampleTime = 0;
       setRecording(true);
@@ -177,15 +322,14 @@ export default function IvrVerifyModal({
         const elapsed = now - startTime;
         setProgress(Math.min(100, (elapsed / durationMs) * 100));
 
-        if (now - lastSampleTime >= 60) {
+        if (now - lastSampleTime >= 50) {
           lastSampleTime = now;
           analyser.getFloatTimeDomainData(timeBuf);
-          // Run MPM pitch on 2048-sample slice for speed, full 4096-pt FFT for sharp formants
           const pitch = detectPitchAndClarity(timeBuf.subarray(0, 2048), audioCtx.sampleRate);
           if (pitch) {
             setLiveHz(Number(pitch.frequency_hz.toFixed(1)));
             setLiveClarity(Number(pitch.clarity.toFixed(3)));
-            if (pitch.clarity >= 0.72) {
+            if (pitch.clarity >= 0.7) {
               capturedRef.current.push({
                 frequency_hz: pitch.frequency_hz,
                 clarity: pitch.clarity,
@@ -209,16 +353,13 @@ export default function IvrVerifyModal({
         if (elapsed < durationMs) {
           rafRef.current = requestAnimationFrame(tick);
         } else {
-          stopMic();
-          setProgress(100);
-          const sig = aggregateAcousticSignature(acousticRef.current);
-          submitVerification(capturedRef.current, sig);
+          void finishAndSubmit();
         }
       };
 
       rafRef.current = requestAnimationFrame(tick);
     } catch (err) {
-      stopMic();
+      stopAll();
       setError(
         err instanceof Error
           ? `Microphone error: ${err.message}`
@@ -248,14 +389,14 @@ export default function IvrVerifyModal({
             <div>
               <h2 className="text-base font-bold text-slate-100">
                 {loginGate
-                  ? 'Phase 2 of 2: 12-Factor Live IVR Login'
+                  ? 'Phase 2 of 2: Spoken Phrase & Voiceprint Login'
                   : '12-Factor Live IVR Biometric Gate'}
               </h2>
               <p className="text-xs text-slate-400">
                 Profile:{' '}
                 <span className="font-semibold text-slate-200">{activeModel.speakerLabel}</span> ·{' '}
                 <span className="text-emerald-300 font-semibold">
-                  ≥7/12 Overall · Pitch Gate · ≥5/8 Timbre
+                  Phrase Gate + ≥7/12 Biometric Factors
                 </span>
               </p>
             </div>
@@ -263,7 +404,7 @@ export default function IvrVerifyModal({
           <button
             type="button"
             onClick={() => {
-              stopMic();
+              stopAll();
               onClose();
             }}
             className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
@@ -279,11 +420,38 @@ export default function IvrVerifyModal({
             <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
               <span>
-                Phase 1 FIDO2 Passkey verified. Complete live voice verification to unlock the
-                vault.
+                Phase 1 FIDO2 Passkey verified. Speak the assigned phrase below to unlock the vault.
               </span>
             </div>
           )}
+
+          {/* Assigned Challenge Phrase Box */}
+          <div className="p-5 rounded-xl bg-slate-950 border border-emerald-500/30 text-center space-y-2">
+            <p className="text-[11px] uppercase tracking-widest text-slate-400">
+              Speak This Challenge Phrase Clearly
+            </p>
+            <p className="text-2xl sm:text-3xl font-mono font-extrabold tracking-widest text-emerald-300">
+              {activePhrase}
+            </p>
+            <div className="flex items-center justify-center gap-4 pt-1">
+              {loginGate && (
+                <button
+                  type="button"
+                  onClick={handleSwitchPhrase}
+                  disabled={recording || busy || switchingPhrase}
+                  className="inline-flex items-center gap-1.5 text-[11px] text-slate-400 hover:text-emerald-300 disabled:opacity-40 transition"
+                >
+                  <RefreshCw className={`w-3 h-3 ${switchingPhrase ? 'animate-spin' : ''}`} />
+                  Switch Phrase
+                </button>
+              )}
+              {liveTranscript && (
+                <span className="text-xs text-slate-300 font-mono">
+                  Heard: &quot;<span className="text-emerald-300">{liveTranscript}</span>&quot;
+                </span>
+              )}
+            </div>
+          </div>
 
           {/* Pitch Band Gauge */}
           <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
@@ -318,17 +486,8 @@ export default function IvrVerifyModal({
             </div>
           </div>
 
-          {/* Live Mic Capture Panel */}
+          {/* Live Mic Capture Controls */}
           <div className="p-5 rounded-xl bg-slate-950/70 border border-slate-800 text-center space-y-4">
-            <div className="space-y-1">
-              <p className="text-[11px] uppercase tracking-wider text-slate-400">
-                Speak clearly in your normal voice for 3 seconds:
-              </p>
-              <p className="font-mono text-sm font-bold text-emerald-300">
-                &quot;AstraPass forensic vault verification&quot;
-              </p>
-            </div>
-
             <div className="flex items-center justify-center gap-6 text-xs font-mono">
               <div className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800">
                 Pitch:{' '}
@@ -369,22 +528,16 @@ export default function IvrVerifyModal({
                   ) : (
                     <Mic className="w-4 h-4" />
                   )}
-                  {busy ? 'Evaluating 12 Factors...' : 'Start 3-Second Voice Check'}
+                  {busy ? 'Verifying Phrase & Voiceprint...' : `Speak "${activePhrase}"`}
                 </button>
               ) : (
                 <button
                   type="button"
-                  onClick={() => {
-                    stopMic();
-                    if (capturedRef.current.length > 0) {
-                      const sig = aggregateAcousticSignature(acousticRef.current);
-                      submitVerification(capturedRef.current, sig);
-                    }
-                  }}
+                  onClick={() => void finishAndSubmit()}
                   className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-red-600 hover:bg-red-500 text-sm font-semibold transition"
                 >
                   <MicOff className="w-4 h-4" />
-                  Stop &amp; Verify Now
+                  Done Speaking — Verify Now
                 </button>
               )}
             </div>
@@ -398,7 +551,7 @@ export default function IvrVerifyModal({
             </div>
           )}
 
-          {/* 12-Factor Verification Result */}
+          {/* Verification Result */}
           {result && (
             <div
               className={`p-5 rounded-xl border space-y-3 ${
@@ -422,11 +575,12 @@ export default function IvrVerifyModal({
                     >
                       {result.verified
                         ? `ACCESS GRANTED — ${result.speakerLabel.toUpperCase()} VERIFIED`
-                        : 'TRESPASS BLOCKED — VOICE MISMATCH'}
+                        : 'ACCESS DENIED — VERIFICATION FAILED'}
                     </p>
                     <p className="text-[11px] text-slate-400">
-                      Pitch Gate: {result.pitchGatePassed ? 'PASS' : 'FAIL'} · Timbre Gate:{' '}
-                      {result.timbrePassed}/{result.timbreTotal} (≥5 required)
+                      Phrase: {result.phraseMatched ? 'MATCHED' : 'MISMATCH'} · Pitch Gate:{' '}
+                      {result.pitchGatePassed ? 'PASS' : 'FAIL'} · Timbre: {result.timbrePassed}/
+                      {result.timbreTotal} (≥4)
                     </p>
                   </div>
                 </div>

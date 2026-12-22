@@ -10,6 +10,10 @@ export interface SessionUser {
   role: UserRole;
 }
 
+export interface PendingIvrSession extends SessionUser {
+  ivrPhrase: string;
+}
+
 const COOKIE_NAME = 'astrapass_session';
 const PENDING_IVR_COOKIE = 'astrapass_pending_ivr';
 export const IVR_VERIFIED_COOKIE = 'astrapass_ivr_verified';
@@ -60,8 +64,8 @@ export async function clearSession() {
   cookieStore.delete(IVR_VERIFIED_COOKIE);
 }
 
-export async function createPendingIvrSession(user: SessionUser) {
-  const token = await new SignJWT({ ...user, scope: 'pending_ivr' })
+export async function createPendingIvrSession(user: SessionUser, ivrPhrase: string) {
+  const token = await new SignJWT({ ...user, ivrPhrase, scope: 'pending_ivr' })
     .setProtectedHeader({ alg: 'HS256' })
     .setIssuedAt()
     .setExpirationTime('5m')
@@ -77,7 +81,7 @@ export async function createPendingIvrSession(user: SessionUser) {
   });
 }
 
-export async function getPendingIvrSession(): Promise<SessionUser | null> {
+export async function getPendingIvrSession(): Promise<PendingIvrSession | null> {
   const cookieStore = await cookies();
   const token = cookieStore.get(PENDING_IVR_COOKIE)?.value;
   if (!token) return null;
@@ -90,6 +94,7 @@ export async function getPendingIvrSession(): Promise<SessionUser | null> {
       username: payload.username as string,
       full_name: payload.full_name as string,
       role: payload.role as UserRole,
+      ivrPhrase: (payload.ivrPhrase as string) || 'SOLAR RIVER',
     };
   } catch {
     return null;

@@ -35,7 +35,7 @@ export default function AuthPage() {
   const [fullName, setFullName] = useState('');
   const [role, setRole] = useState<Role>('officer');
 
-  // Optional IVR dataset + mandatory 3s vocal-tract timbre capture when IVR is ticked
+  // Optional IVR dataset + mandatory 4s voiceprint enrollment on both phrases
   const [enableIvrOnRegister, setEnableIvrOnRegister] = useState(false);
   const [ivrCsvText, setIvrCsvText] = useState<string | null>(null);
   const [ivrFileName, setIvrFileName] = useState<string | null>(null);
@@ -47,6 +47,7 @@ export default function AuthPage() {
 
   // Phase 2 IVR gate during login
   const [pendingIvrLogin, setPendingIvrLogin] = useState(false);
+  const [challengePhrase, setChallengePhrase] = useState('SOLAR RIVER');
   const [ivrModelInfo, setIvrModelInfo] = useState<IvrModelSummary | null>(null);
   const [ivrOpen, setIvrOpen] = useState(false);
 
@@ -106,14 +107,21 @@ export default function AuthPage() {
       });
       audioCtx = new AudioContext();
       const source = audioCtx.createMediaStreamSource(stream);
+
+      const hpFilter = audioCtx.createBiquadFilter();
+      hpFilter.type = 'highpass';
+      hpFilter.frequency.value = 80;
+
       const analyser = audioCtx.createAnalyser();
       analyser.fftSize = 4096;
-      source.connect(analyser);
+
+      source.connect(hpFilter);
+      hpFilter.connect(analyser);
 
       const timeBuf = new Float32Array(analyser.fftSize);
       const freqDbBuf = new Float32Array(analyser.frequencyBinCount);
       const collected: AcousticFrameFeatures[] = [];
-      const durationMs = 3200;
+      const durationMs = 4000;
       const startTime = Date.now();
       let lastSampleTime = 0;
 
@@ -125,14 +133,14 @@ export default function AuthPage() {
           const elapsed = now - startTime;
           setTimbreProgress(Math.min(100, (elapsed / durationMs) * 100));
 
-          if (now - lastSampleTime >= 60) {
+          if (now - lastSampleTime >= 50) {
             lastSampleTime = now;
             analyser.getFloatTimeDomainData(timeBuf);
             const pitch = detectPitchAndClarity(
               timeBuf.subarray(0, 2048),
               audioCtx!.sampleRate
             );
-            if (pitch && pitch.clarity >= 0.72) {
+            if (pitch && pitch.clarity >= 0.7) {
               analyser.getFloatFrequencyData(freqDbBuf);
               const frame = extractAcousticFrame(
                 freqDbBuf,
@@ -155,14 +163,14 @@ export default function AuthPage() {
       const sig = aggregateAcousticSignature(collected);
       if (!sig) {
         throw new Error(
-          'Not enough clear voice detected. Speak "AstraPass forensic vault verification" clearly.'
+          'Not enough clear voice detected. Say "Solar River, Shadow Valley" clearly.'
         );
       }
 
       setIvrAcousticProfile(sig);
       setStatus({
         type: 'ok',
-        text: `Vocal-tract voiceprint captured (${sig.frameCount} frames · Centroid ${sig.spectralCentroidHz.toFixed(0)} Hz).`,
+        text: `Voiceprint enrolled (${sig.frameCount} frames · Centroid ${sig.spectralCentroidHz.toFixed(0)} Hz).`,
       });
     } catch (err) {
       setStatus({
@@ -190,7 +198,7 @@ export default function AuthPage() {
         }
         if (enableIvrOnRegister && !ivrAcousticProfile) {
           throw new Error(
-            'Please record your 3-second vocal-tract voiceprint before enrolling.'
+            'Please record your voiceprint ("Solar River, Shadow Valley") before enrolling.'
           );
         }
 
@@ -222,7 +230,7 @@ export default function AuthPage() {
         setStatus({
           type: 'ok',
           text: verData.timbreEnrolled
-            ? 'Passkey + 12-Factor Voiceprint linked! Redirecting...'
+            ? 'Passkey + Phrase Voiceprint linked! Redirecting...'
             : 'Hardware passkey enrolled! Redirecting...',
         });
         router.push('/dashboard');
@@ -247,10 +255,11 @@ export default function AuthPage() {
 
         if (verData.requiresIvr) {
           setPendingIvrLogin(true);
+          setChallengePhrase(verData.challengePhrase || 'SOLAR RIVER');
           setIvrModelInfo(verData.ivrModelInfo || null);
           setStatus({
             type: 'ok',
-            text: 'Phase 1 Passkey verified! Complete Phase 2 12-Factor IVR Voice Check.',
+            text: `Phase 1 Passkey verified! Speak "${verData.challengePhrase || 'SOLAR RIVER'}" to complete login.`,
           });
           setIvrOpen(true);
           return;
@@ -370,7 +379,7 @@ export default function AuthPage() {
                 </div>
               </div>
 
-              {/* Optional IVR Dataset + Mandatory 3s Timbre Capture */}
+              {/* Optional IVR Dataset + 4s Phrase Voiceprint Enrollment */}
               <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
                 <label className="flex items-center justify-between gap-3 cursor-pointer">
                   <div className="flex items-center gap-2.5">
@@ -380,7 +389,7 @@ export default function AuthPage() {
                         Add 12-Factor IVR Voice Login (Optional)
                       </p>
                       <p className="text-[11px] text-slate-500">
-                        Requires pitch CSV + 3-second vocal-tract voiceprint
+                        Pitch CSV + spoken voiceprint (&quot;Solar River, Shadow Valley&quot;)
                       </p>
                     </div>
                   </div>
@@ -434,10 +443,10 @@ export default function AuthPage() {
                       >
                         <Mic className="w-3.5 h-3.5" />
                         {recordingTimbre
-                          ? 'Recording (3s)... Say "AstraPass forensic vault verification"'
+                          ? 'Recording (4s)... Say "Solar River, Shadow Valley"'
                           : ivrAcousticProfile
                           ? `2. Voiceprint Captured (${ivrAcousticProfile.frameCount} frames) · Re-record`
-                          : '2. Record 3s Voiceprint (Required for IVR)'}
+                          : '2. Record Voiceprint: "Solar River, Shadow Valley"'}
                       </button>
 
                       {recordingTimbre && (
@@ -487,7 +496,7 @@ export default function AuthPage() {
               className="w-full py-2.5 rounded-xl border border-emerald-500/50 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 font-semibold text-sm flex items-center justify-center gap-2 transition"
             >
               <AudioWaveform className="w-4 h-4" />
-              Continue Phase 2: 12-Factor IVR Check
+              Continue Phase 2: Speak &quot;{challengePhrase}&quot;
             </button>
           )}
         </form>
@@ -497,12 +506,13 @@ export default function AuthPage() {
         open={ivrOpen}
         onClose={() => setIvrOpen(false)}
         loginGate={true}
+        challengePhrase={challengePhrase}
         modelInfo={ivrModelInfo}
         onVerified={(res) => {
           if (res.verified && res.sessionGranted) {
             setStatus({
               type: 'ok',
-              text: `IVR Passed (${res.passedFactors}/${res.totalFactors} factors · ${res.medianFreqHz} Hz)! Entering Vault...`,
+              text: `Phrase & Voiceprint Verified (${res.passedFactors}/${res.totalFactors} factors)! Entering Vault...`,
             });
             setTimeout(() => {
               setIvrOpen(false);
@@ -511,7 +521,7 @@ export default function AuthPage() {
           } else if (!res.verified) {
             setStatus({
               type: 'error',
-              text: `IVR Denied (${res.passedFactors}/${res.totalFactors} factors · Timbre ${res.timbrePassed}/8). Retry to complete login.`,
+              text: res.reason,
             });
           }
         }}

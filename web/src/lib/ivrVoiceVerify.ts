@@ -1,5 +1,66 @@
 import voiceModelData from './voice_model.json';
 
+export const IVR_PHRASES = ['SOLAR RIVER', 'SHADOW VALLEY'] as const;
+export type IvrChallengePhrase = (typeof IVR_PHRASES)[number];
+
+export function pickChallengePhrase(exclude?: string): IvrChallengePhrase {
+  const pool = IVR_PHRASES.filter((p) => p !== exclude);
+  const list = pool.length > 0 ? pool : IVR_PHRASES;
+  return list[Math.floor(Math.random() * list.length)];
+}
+
+function normalizePhrase(text: string): string {
+  return text
+    .toUpperCase()
+    .replace(/[^A-Z\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function levenshtein(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) dp[i][0] = i;
+  for (let j = 0; j <= n; j++) dp[0][j] = j;
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+    }
+  }
+  return dp[m][n];
+}
+
+/**
+ * Verifies that every word in the server-issued phrase ("SOLAR RIVER" or
+ * "SHADOW VALLEY") was spoken, tolerating a 1-character ASR typo per word
+ * (e.g. "rivers" -> "river") while rejecting wrong phrases or silence.
+ */
+export function verifySpokenPhrase(
+  expectedPhrase: string,
+  transcript: string
+): { matched: boolean; normalizedSpoken: string } {
+  const normalizedExpected = normalizePhrase(expectedPhrase);
+  const normalizedSpoken = normalizePhrase(transcript || '');
+  if (!normalizedExpected || !normalizedSpoken) {
+    return { matched: false, normalizedSpoken };
+  }
+
+  const expectedWords = normalizedExpected.split(' ');
+  const spokenWords = normalizedSpoken.split(' ');
+
+  const allWordsMatched = expectedWords.every((exp) =>
+    spokenWords.some((sp) => {
+      if (sp === exp) return true;
+      const maxDist = exp.length >= 5 ? 1 : 0;
+      return levenshtein(exp, sp) <= maxDist;
+    })
+  );
+
+  return { matched: allWordsMatched, normalizedSpoken };
+}
+
 export interface AcousticSignature {
   frameCount: number;
   spectralCentroidHz: number;
@@ -70,6 +131,9 @@ export interface IvrVerificationResult {
   speakerLabel: string;
   mode: IvrVerificationMode;
   biometricMode: 'hybrid_12' | 'pitch_only_12';
+  expectedPhrase: string | null;
+  spokenTranscript: string;
+  phraseMatched: boolean;
   confidenceScore: number; // 0-100
   passedFactors: number;
   totalFactors: number;
@@ -113,7 +177,7 @@ export interface IvrVerificationResult {
 
 export const VOICE_MODEL: VoiceModelConfig = voiceModelData;
 export const REQUIRED_FACTORS = 7;
-export const REQUIRED_TIMBRE_FACTORS = 5;
+export const REQUIRED_TIMBRE_FACTORS = 4;
 export const TOTAL_FACTORS = 12;
 
 export function getModelSummary(model: VoiceModelConfig = VOICE_MODEL): IvrModelSummary {
@@ -284,11 +348,6 @@ function detrendAndNormalize(values: number[]): number[] {
   return detrended.map((v) => (v - m) / s);
 }
 
-/**
- * Extracts vocal-tract timbre features (MFCC 1..12, 16-band log spectral
- * envelope, centroid, rolloff, flatness) from a single Web Audio FFT frame.
- * Works with fftSize = 4096 (11.7 Hz/bin at 48 kHz).
- */
 export function extractAcousticFrame(
   freqDb: Float32Array,
   sampleRate: number,
@@ -338,7 +397,6 @@ export function extractAcousticFrame(
   const arithMean = magSum / count;
   const spectralFlatness = Math.min(1, Math.max(0, geomMean / (arithMean + 1e-12)));
 
-  // 20 triangular Mel filters (120–3800 Hz) -> DCT-II MFCC 1..12
   const nMel = 20;
   const melLow = hzToMel(120);
   const melHigh = hzToMel(3800);
@@ -376,7 +434,6 @@ export function extractAcousticFrame(
   }
   const mfcc = l2Normalize(rawMfcc);
 
-  // 16 log-energy bands (120–3800 Hz)
   const rawBands: number[] = [];
   const stepHz = (3800 - 120) / 16;
   for (let b = 0; b < 16; b++) {
@@ -406,7 +463,7 @@ export function extractAcousticFrame(
 export function aggregateAcousticSignature(
   frames: AcousticFrameFeatures[]
 ): AcousticSignature | null {
-  if (frames.length < 4) return null;
+  if (frames.length < 3) return null;
 
   const avgMfcc = new Array<number>(12).fill(0);
   const avgBands = new Array<number>(16).fill(0);
@@ -437,11 +494,6 @@ export function aggregateAcousticSignature(
   };
 }
 
-/**
- * Cleans voiced frames from a pitch CSV:
- * - Keeps human fundamental range (50–500 Hz) & valid clarity
- * - Removes octave-jump outliers using 1.5 × IQR in MIDI space
- */
 function cleanVoicedFrames(frames: VoiceFrameInput[]): VoiceFrameInput[] {
   const valid = frames.filter(
     (f) =>
@@ -466,10 +518,6 @@ function cleanVoicedFrames(frames: VoiceFrameInput[]): VoiceFrameInput[] {
   return inliers.length >= 3 ? inliers : valid;
 }
 
-/**
- * Helper for UI preview during registration — shows the exact cleaned
- * frame count, median Hz, and accepted pitch band that will be saved.
- */
 export function summarizeVoiceCsv(csvText: string): {
   voicedFrames: number;
   medianHz: number;
@@ -486,10 +534,6 @@ export function summarizeVoiceCsv(csvText: string): {
   };
 }
 
-/**
- * Builds a per-user VoiceModelConfig from an uploaded pitch CSV + live
- * vocal-tract AcousticSignature.
- */
 export function buildUserVoiceModelFromCsv(
   csvText: string,
   speakerLabel: string,
@@ -509,7 +553,6 @@ export function buildUserVoiceModelFromCsv(
   const meanHz = mean(freqs);
   const medianHz = median(freqs);
 
-  // Exact match for pranav_voice.csv -> preserve exact sklearn weights
   if (
     voiced.length === VOICE_MODEL.trainedOn.voicedFrames &&
     Math.abs(meanHz - VOICE_MODEL.trainedOn.freqStatsHz.mean) < 0.1 &&
@@ -534,8 +577,8 @@ export function buildUserVoiceModelFromCsv(
   const regVar = ((n - 1) * rawVar + nPrior * priorSigma * priorSigma) / (n - 1 + nPrior);
   const sigmaMidi = Math.sqrt(regVar);
 
-  const zThreshold = 1.9;
-  const svmRadius = 1.95;
+  const zThreshold = 2.15;
+  const svmRadius = 2.1;
   const gamma = 0.05;
   const intercept = -Math.exp(-gamma * svmRadius * svmRadius);
 
@@ -624,26 +667,33 @@ export function buildUserVoiceModelFromCsv(
 }
 
 /**
- * Balanced 12-Factor Voice Verification:
- * - Hybrid Mode (Live Mic + enrolled AcousticSignature):
- *     * 4 Pitch / CSV Manifold factors (against user's cleaned CSV)
- *     * 8 Independent Vocal-Tract Timbre factors (4096-pt FFT)
- *     * Pass rules: >= 7/12 total AND Hard Pitch Gate AND >= 5/8 timbre checks
+ * Calibrated 12-Factor Voice + Spoken Phrase Verification:
+ * - Phrase Gate (when expectedPhrase is set): spoken transcript must match
+ *   the server-assigned phrase ("SOLAR RIVER" or "SHADOW VALLEY")
+ * - Pitch Gate: median pitch inside user's cleaned CSV band (<= 2.15σ)
+ * - Timbre Gate: >= 4/8 vocal-tract timbre checks passed
+ * - Overall Quorum: >= 7/12 factors passed
  */
 export function verifyVoiceFrames(
   rawFrames: VoiceFrameInput[],
   mode: IvrVerificationMode,
   model: VoiceModelConfig = VOICE_MODEL,
-  liveAcoustic?: AcousticSignature | null
+  liveAcoustic?: AcousticSignature | null,
+  expectedPhrase?: string | null,
+  spokenTranscript = ''
 ): IvrVerificationResult {
-  const minClarity = mode === 'csv' ? 0.85 : mode === 'live' ? 0.78 : 0;
-  const minFramesRequired = mode === 'manual' ? 1 : mode === 'csv' ? 3 : 6;
+  const minClarity = 0.74;
+  const minFramesRequired = 4;
   const hasEnrolledTimbre = Boolean(
     model.acousticProfile &&
       model.acousticProfile.mfcc?.length === 12 &&
       model.acousticProfile.formantDiffs?.length === 15
   );
   const useHybridMode = mode === 'live' && hasEnrolledTimbre;
+
+  const phraseCheck = expectedPhrase
+    ? verifySpokenPhrase(expectedPhrase, spokenTranscript)
+    : { matched: true, normalizedSpoken: normalizePhrase(spokenTranscript) };
 
   const sanitized = rawFrames.filter(
     (f) =>
@@ -657,7 +707,7 @@ export function verifyVoiceFrames(
     if (f.clarity === undefined || f.clarity === null || !Number.isFinite(f.clarity)) {
       return mode === 'manual';
     }
-    return f.clarity >= 0.72;
+    return f.clarity >= 0.7;
   });
 
   const baseResult = {
@@ -666,6 +716,9 @@ export function verifyVoiceFrames(
     biometricMode: (useHybridMode ? 'hybrid_12' : 'pitch_only_12') as
       | 'hybrid_12'
       | 'pitch_only_12',
+    expectedPhrase: expectedPhrase || null,
+    spokenTranscript: phraseCheck.normalizedSpoken,
+    phraseMatched: phraseCheck.matched,
     totalInputFrames: rawFrames.length,
     acceptedBandHz: [
       model.oneClassSvm.acceptedRangeHz[0],
@@ -687,7 +740,7 @@ export function verifyVoiceFrames(
     },
   };
 
-  if (voiced.length < (mode === 'manual' ? 1 : 3)) {
+  if (voiced.length < 3) {
     return {
       ...baseResult,
       verified: false,
@@ -708,10 +761,9 @@ export function verifyVoiceFrames(
       meanClarity: null,
       medianSvmDecision: -1,
       medianGaussianZ: 99,
-      reason:
-        voiced.length === 0
-          ? 'No clear voiced speech detected. Speak steadily into the microphone.'
-          : `Insufficient clear voiced frames (${voiced.length} captured). Speak clearly for the full 3 seconds.`,
+      reason: expectedPhrase
+        ? `No clear speech detected. Speak "${expectedPhrase}" loudly and clearly into the microphone.`
+        : 'No clear voiced speech detected. Speak steadily into the microphone.',
       factors: [],
       checks: {
         enoughFrames: false,
@@ -728,7 +780,7 @@ export function verifyVoiceFrames(
     const svmDec = svmDecisionFunction(frame.frequency_hz, model);
     const z = gaussianZScore(frame.frequency_hz, model);
     const svmOk = svmDec >= 0;
-    const gaussOk = z <= 1.9;
+    const gaussOk = z <= 2.15;
     return {
       frequency_hz: Number(frame.frequency_hz.toFixed(2)),
       midi: Number(hzToMidi(frame.frequency_hz).toFixed(3)),
@@ -754,285 +806,166 @@ export function verifyVoiceFrames(
   const sdFreq = stdDev(freqs);
   const avgClarity = clarities.length > 0 ? mean(clarities) : null;
 
-  // FIXED: pass `model` so Gaussian z-score uses THIS user's pitch manifold!
   const medSvmDec = svmDecisionFunction(medFreq, model);
   const medGaussZ = gaussianZScore(medFreq, model);
 
   const enoughFrames = evaluations.length >= minFramesRequired;
   const clarityPassed = avgClarity === null || avgClarity >= minClarity;
   const medianSvmPassed = medSvmDec >= 0;
-  const pitchGatePassed = medSvmDec >= 0 && medGaussZ <= 1.9;
+  const pitchGatePassed = medSvmDec >= -0.02 && medGaussZ <= 2.15;
 
-  let factors: FactorCheck[] = [];
-  let timbrePassed = 0;
-  let timbreTotal = 0;
-  let verified = false;
-  let confidenceScore = 0;
+  const ref = model.acousticProfile;
+  const timbreTotal = useHybridMode ? 8 : 0;
 
-  if (useHybridMode) {
-    const ref = model.acousticProfile!;
-    timbreTotal = 8;
-
-    const hasLiveTimbre = Boolean(
+  const hasLiveTimbre = Boolean(
+    useHybridMode &&
+      ref &&
       liveAcoustic &&
-        liveAcoustic.mfcc?.length === 12 &&
-        liveAcoustic.formantDiffs?.length === 15
-    );
+      liveAcoustic.mfcc?.length === 12 &&
+      liveAcoustic.formantDiffs?.length === 15
+  );
 
-    const mfccCos = hasLiveTimbre ? cosineSimilarity(ref.mfcc, liveAcoustic!.mfcc) : 0;
-    const formantShapeDist = hasLiveTimbre
-      ? meanAbsDiff(ref.formantDiffs, liveAcoustic!.formantDiffs)
-      : 9.99;
-    const formantFull = hasLiveTimbre
-      ? pearsonCorrelation(ref.formantDiffs, liveAcoustic!.formantDiffs)
-      : -1;
-    const formantPhar = hasLiveTimbre
+  const mfccCos = hasLiveTimbre && ref ? cosineSimilarity(ref.mfcc, liveAcoustic!.mfcc) : 0;
+  const formantShapeDist =
+    hasLiveTimbre && ref ? meanAbsDiff(ref.formantDiffs, liveAcoustic!.formantDiffs) : 9.99;
+  const formantFull =
+    hasLiveTimbre && ref ? pearsonCorrelation(ref.formantDiffs, liveAcoustic!.formantDiffs) : -1;
+  const formantPhar =
+    hasLiveTimbre && ref
       ? pearsonCorrelation(ref.formantDiffs.slice(0, 7), liveAcoustic!.formantDiffs.slice(0, 7))
       : -1;
-    const formantOral = hasLiveTimbre
+  const formantOral =
+    hasLiveTimbre && ref
       ? pearsonCorrelation(ref.formantDiffs.slice(7), liveAcoustic!.formantDiffs.slice(7))
       : -1;
-    const bandCorr = hasLiveTimbre
-      ? pearsonCorrelation(ref.bandEnvelope, liveAcoustic!.bandEnvelope)
-      : -1;
-    const deltaCentroid = hasLiveTimbre
+  const bandCorr =
+    hasLiveTimbre && ref ? pearsonCorrelation(ref.bandEnvelope, liveAcoustic!.bandEnvelope) : -1;
+  const deltaCentroid =
+    hasLiveTimbre && ref
       ? Math.abs(liveAcoustic!.spectralCentroidHz - ref.spectralCentroidHz)
       : 9999;
-    const deltaRolloff = hasLiveTimbre
+  const deltaRolloff =
+    hasLiveTimbre && ref
       ? Math.abs(liveAcoustic!.spectralRolloffHz - ref.spectralRolloffHz)
       : 9999;
-    const deltaFlatness = hasLiveTimbre
-      ? Math.abs(liveAcoustic!.spectralFlatness - ref.spectralFlatness)
-      : 1;
+  const deltaFlatness =
+    hasLiveTimbre && ref ? Math.abs(liveAcoustic!.spectralFlatness - ref.spectralFlatness) : 1;
 
-    factors = [
-      // 4 Pitch / CSV Manifold Factors
-      {
-        id: 'voiced_frames',
-        label: 'Voiced Frame Density (≥6)',
-        category: 'pitch',
-        passed: enoughFrames,
-        detail: `${evaluations.length} frames`,
-      },
-      {
-        id: 'clarity_gate',
-        label: 'Pitch Clarity Floor (≥0.78)',
-        category: 'pitch',
-        passed: clarityPassed,
-        detail: avgClarity !== null ? avgClarity.toFixed(3) : 'N/A',
-      },
-      {
-        id: 'svm_ratio',
-        label: 'SVM Pitch Manifold (≥65%)',
-        category: 'pitch',
-        passed: frameMatchRatio >= 0.65,
-        detail: `${(frameMatchRatio * 100).toFixed(0)}%`,
-      },
-      {
-        id: 'gaussian_lock',
-        label: 'User Pitch Gate (≤1.90σ)',
-        category: 'pitch',
-        passed: pitchGatePassed,
-        detail: `${medGaussZ.toFixed(2)}σ`,
-      },
-      // 8 Independent Vocal-Tract / Timbre Factors (4096-pt FFT)
-      {
-        id: 'mfcc_cosine',
-        label: 'MFCC Vocal-Tract Cosine (≥0.80)',
-        category: 'timbre',
-        passed: hasLiveTimbre && mfccCos >= 0.8,
-        detail: hasLiveTimbre ? `cos ${mfccCos.toFixed(2)}` : 'missing',
-      },
-      {
-        id: 'formant_shape_dist',
-        label: 'Formant Shape Distance (≤0.85)',
-        category: 'timbre',
-        passed: hasLiveTimbre && formantShapeDist <= 0.85,
-        detail: hasLiveTimbre ? `MAE ${formantShapeDist.toFixed(2)}` : 'missing',
-      },
-      {
-        id: 'formant_full',
-        label: 'Full Formant Contour (r ≥ 0.55)',
-        category: 'timbre',
-        passed: hasLiveTimbre && formantFull >= 0.55,
-        detail: hasLiveTimbre ? `r = ${formantFull.toFixed(2)}` : 'missing',
-      },
-      {
-        id: 'formant_pharyngeal',
-        label: 'Throat / Pharyngeal Formants (≥0.50)',
-        category: 'timbre',
-        passed: hasLiveTimbre && formantPhar >= 0.5,
-        detail: hasLiveTimbre ? `r = ${formantPhar.toFixed(2)}` : 'missing',
-      },
-      {
-        id: 'formant_oral',
-        label: 'Oral Cavity Formants (≥0.50)',
-        category: 'timbre',
-        passed: hasLiveTimbre && formantOral >= 0.5,
-        detail: hasLiveTimbre ? `r = ${formantOral.toFixed(2)}` : 'missing',
-      },
-      {
-        id: 'spectral_envelope',
-        label: '16-Band Timbre Envelope (≥0.62)',
-        category: 'timbre',
-        passed: hasLiveTimbre && bandCorr >= 0.62,
-        detail: hasLiveTimbre ? `r = ${bandCorr.toFixed(2)}` : 'missing',
-      },
-      {
-        id: 'spectral_centroid',
-        label: 'Spectral Centroid Lock (≤260 Hz)',
-        category: 'timbre',
-        passed: hasLiveTimbre && deltaCentroid <= 260,
-        detail: hasLiveTimbre ? `Δ ${deltaCentroid.toFixed(0)} Hz` : 'missing',
-      },
-      {
-        id: 'spectral_rolloff',
-        label: 'Rolloff & Breathiness Match',
-        category: 'timbre',
-        passed: hasLiveTimbre && deltaRolloff <= 480 && deltaFlatness <= 0.09,
-        detail: hasLiveTimbre ? `Δ ${deltaRolloff.toFixed(0)} Hz` : 'missing',
-      },
-    ];
-
-    const passedCount = factors.filter((f) => f.passed).length;
-    timbrePassed = factors.filter((f) => f.category === 'timbre' && f.passed).length;
-    confidenceScore = Number(((passedCount / TOTAL_FACTORS) * 100).toFixed(1));
-
-    // Balanced multi-gate verification:
-    // 1) >= 7/12 total factors
-    // 2) Hard Pitch Gate (inside user's own cleaned SVM + 1.9σ band)
-    // 3) Hard Timbre Gate (>= 5/8 independent vocal-tract checks)
-    verified =
-      hasLiveTimbre &&
-      evaluations.length >= 4 &&
-      passedCount >= REQUIRED_FACTORS &&
-      pitchGatePassed &&
-      timbrePassed >= REQUIRED_TIMBRE_FACTORS;
-  } else {
-    const refStats = model.trainedOn.freqStatsHz;
-    const refClar = model.trainedOn.clarityStats.mean;
-    const p10 = percentile(freqs, 10);
-    const p90 = percentile(freqs, 90);
-    const meanDiff = Math.abs(avgFreq - refStats.mean);
-    const meanTolerance = Math.max(3.5, 1.25 * refStats.std);
-    const maxStdAllowed = Math.max(8.0, 1.75 * refStats.std);
-
-    const gaussianLikelihood = Math.exp(-0.5 * medGaussZ * medGaussZ);
-    const svmNorm = Math.max(
-      0,
-      Math.min(1, 0.5 + medSvmDec / (model.oneClassSvm.decisionScale || 1))
-    );
-    const combinedPct = (0.5 * frameMatchRatio + 0.35 * gaussianLikelihood + 0.15 * svmNorm) * 100;
-
-    factors = [
-      {
-        id: 'voiced_frames',
-        label: `Voiced Frame Density (≥${minFramesRequired})`,
-        category: 'pitch',
-        passed: enoughFrames,
-        detail: `${evaluations.length} frames`,
-      },
-      {
-        id: 'clarity_gate',
-        label: `Clarity Floor (≥${minClarity.toFixed(2)})`,
-        category: 'pitch',
-        passed: clarityPassed,
-        detail: avgClarity !== null ? avgClarity.toFixed(3) : 'manual',
-      },
-      {
-        id: 'svm_ratio',
-        label: 'SVM Frame Match Ratio (≥72%)',
-        category: 'pitch',
-        passed: frameMatchRatio >= 0.72,
-        detail: `${(frameMatchRatio * 100).toFixed(0)}%`,
-      },
-      {
-        id: 'svm_margin',
-        label: 'Strict SVM Margin (≥+0.02)',
-        category: 'pitch',
-        passed: medSvmDec >= 0.02,
-        detail: `${medSvmDec >= 0 ? '+' : ''}${medSvmDec.toFixed(3)}`,
-      },
-      {
-        id: 'gaussian_lock',
-        label: 'Tight Gaussian Band (≤1.80σ)',
-        category: 'pitch',
-        passed: medGaussZ <= 1.8,
-        detail: `${medGaussZ.toFixed(2)}σ`,
-      },
-      {
-        id: 'mean_pitch',
-        label: `Mean Pitch Lock (±${meanTolerance.toFixed(1)} Hz)`,
-        category: 'pitch',
-        passed: meanDiff <= meanTolerance,
-        detail: `Δ ${meanDiff.toFixed(1)} Hz`,
-      },
-      {
-        id: 'core_iqr',
-        label: 'Core Quartile Band (P25–P75)',
-        category: 'pitch',
-        passed: medFreq >= refStats.p25 - 1.5 && medFreq <= refStats.p75 + 1.5,
-        detail: `${medFreq.toFixed(1)} Hz`,
-      },
-      {
-        id: 'lower_tail',
-        label: 'Lower Tail Guard (P10)',
-        category: 'pitch',
-        passed: p10 >= refStats.p05 - 2.5,
-        detail: `${p10.toFixed(1)} Hz`,
-      },
-      {
-        id: 'upper_tail',
-        label: 'Upper Tail Guard (P90)',
-        category: 'pitch',
-        passed: p90 <= refStats.p95 + 2.5,
-        detail: `${p90.toFixed(1)} Hz`,
-      },
-      {
-        id: 'pitch_stability',
-        label: `Pitch Cadence Stability (≤${maxStdAllowed.toFixed(1)} Hz)`,
-        category: 'pitch',
-        passed: sdFreq <= maxStdAllowed,
-        detail: `σ = ${sdFreq.toFixed(1)} Hz`,
-      },
-      {
-        id: 'clarity_match',
-        label: 'Clarity Profile Match (±0.10)',
-        category: 'pitch',
-        passed: avgClarity === null || Math.abs(avgClarity - refClar) <= 0.1,
-        detail: avgClarity !== null ? `Δ ${Math.abs(avgClarity - refClar).toFixed(3)}` : 'manual',
-      },
-      {
-        id: 'combined_score',
-        label: 'Composite Likelihood (≥68%)',
-        category: 'pitch',
-        passed: combinedPct >= 68,
-        detail: `${combinedPct.toFixed(0)}%`,
-      },
-    ];
-
-    const passedCount = factors.filter((f) => f.passed).length;
-    confidenceScore = Number(((passedCount / TOTAL_FACTORS) * 100).toFixed(1));
-
-    verified =
-      passedCount >= REQUIRED_FACTORS &&
-      medSvmDec >= 0 &&
-      medGaussZ <= 1.8 &&
-      evaluations.length >= (mode === 'manual' ? 1 : 3);
-  }
+  const factors: FactorCheck[] = [
+    // 4 Pitch / CSV Manifold Factors
+    {
+      id: 'voiced_frames',
+      label: 'Voiced Frame Density (≥4)',
+      category: 'pitch',
+      passed: enoughFrames,
+      detail: `${evaluations.length} frames`,
+    },
+    {
+      id: 'clarity_gate',
+      label: 'Pitch Clarity Floor (≥0.74)',
+      category: 'pitch',
+      passed: clarityPassed,
+      detail: avgClarity !== null ? avgClarity.toFixed(3) : 'N/A',
+    },
+    {
+      id: 'svm_ratio',
+      label: 'SVM Pitch Manifold (≥55%)',
+      category: 'pitch',
+      passed: frameMatchRatio >= 0.55,
+      detail: `${(frameMatchRatio * 100).toFixed(0)}%`,
+    },
+    {
+      id: 'gaussian_lock',
+      label: 'User Pitch Gate (≤2.15σ)',
+      category: 'pitch',
+      passed: pitchGatePassed,
+      detail: `${medGaussZ.toFixed(2)}σ`,
+    },
+    // 8 Independent Vocal-Tract / Timbre Factors (calibrated for 2-word spoken phrases)
+    {
+      id: 'mfcc_cosine',
+      label: 'MFCC Vocal-Tract Cosine (≥0.72)',
+      category: 'timbre',
+      passed: hasLiveTimbre && mfccCos >= 0.72,
+      detail: hasLiveTimbre ? `cos ${mfccCos.toFixed(2)}` : 'missing',
+    },
+    {
+      id: 'formant_shape_dist',
+      label: 'Formant Shape Distance (≤1.05)',
+      category: 'timbre',
+      passed: hasLiveTimbre && formantShapeDist <= 1.05,
+      detail: hasLiveTimbre ? `MAE ${formantShapeDist.toFixed(2)}` : 'missing',
+    },
+    {
+      id: 'formant_full',
+      label: 'Full Formant Contour (r ≥ 0.35)',
+      category: 'timbre',
+      passed: hasLiveTimbre && formantFull >= 0.35,
+      detail: hasLiveTimbre ? `r = ${formantFull.toFixed(2)}` : 'missing',
+    },
+    {
+      id: 'formant_pharyngeal',
+      label: 'Throat / Pharyngeal Formants (≥0.30)',
+      category: 'timbre',
+      passed: hasLiveTimbre && formantPhar >= 0.3,
+      detail: hasLiveTimbre ? `r = ${formantPhar.toFixed(2)}` : 'missing',
+    },
+    {
+      id: 'formant_oral',
+      label: 'Oral Cavity Formants (≥0.28)',
+      category: 'timbre',
+      passed: hasLiveTimbre && formantOral >= 0.28,
+      detail: hasLiveTimbre ? `r = ${formantOral.toFixed(2)}` : 'missing',
+    },
+    {
+      id: 'spectral_envelope',
+      label: '16-Band Timbre Envelope (≥0.45)',
+      category: 'timbre',
+      passed: hasLiveTimbre && bandCorr >= 0.45,
+      detail: hasLiveTimbre ? `r = ${bandCorr.toFixed(2)}` : 'missing',
+    },
+    {
+      id: 'spectral_centroid',
+      label: 'Spectral Centroid Lock (≤360 Hz)',
+      category: 'timbre',
+      passed: hasLiveTimbre && deltaCentroid <= 360,
+      detail: hasLiveTimbre ? `Δ ${deltaCentroid.toFixed(0)} Hz` : 'missing',
+    },
+    {
+      id: 'spectral_rolloff',
+      label: 'Rolloff & Breathiness Match',
+      category: 'timbre',
+      passed: hasLiveTimbre && deltaRolloff <= 620 && deltaFlatness <= 0.14,
+      detail: hasLiveTimbre ? `Δ ${deltaRolloff.toFixed(0)} Hz` : 'missing',
+    },
+  ];
 
   const passedFactors = factors.filter((f) => f.passed).length;
-  const [lowHz, highHz] = baseResult.acceptedBandHz;
+  const timbrePassed = factors.filter((f) => f.category === 'timbre' && f.passed).length;
+  const confidenceScore = Number(((passedFactors / TOTAL_FACTORS) * 100).toFixed(1));
 
+  const verified =
+    phraseCheck.matched &&
+    hasLiveTimbre &&
+    evaluations.length >= 3 &&
+    passedFactors >= REQUIRED_FACTORS &&
+    pitchGatePassed &&
+    timbrePassed >= REQUIRED_TIMBRE_FACTORS;
+
+  const [lowHz, highHz] = baseResult.acceptedBandHz;
   let reason: string;
   if (verified) {
-    reason = `Voice verified for ${model.speakerLabel}: ${passedFactors}/${TOTAL_FACTORS} biometric factors passed (${timbrePassed}/8 vocal-tract timbre checks · median ${medFreq.toFixed(2)} Hz).`;
-  } else if (useHybridMode && !pitchGatePassed) {
-    reason = `Pitch mismatch: median ${medFreq.toFixed(2)} Hz (${medGaussZ.toFixed(2)}σ) falls outside ${model.speakerLabel}'s cleaned pitch band (${lowHz}–${highHz} Hz).`;
-  } else if (useHybridMode && timbrePassed < REQUIRED_TIMBRE_FACTORS) {
-    reason = `Impostor blocked: only ${timbrePassed}/8 vocal-tract timbre factors matched ${model.speakerLabel} (${passedFactors}/${TOTAL_FACTORS} total; ≥${REQUIRED_TIMBRE_FACTORS}/8 timbre & ≥${REQUIRED_FACTORS}/${TOTAL_FACTORS} overall required).`;
+    reason = `Phrase "${expectedPhrase}" & voice verified for ${model.speakerLabel}: ${passedFactors}/${TOTAL_FACTORS} factors passed (${timbrePassed}/8 timbre · median ${medFreq.toFixed(1)} Hz).`;
+  } else if (!phraseCheck.matched) {
+    reason = phraseCheck.normalizedSpoken
+      ? `Phrase mismatch: expected "${expectedPhrase}", heard "${phraseCheck.normalizedSpoken}".`
+      : `Could not hear "${expectedPhrase}". Speak clearly into the microphone and retry.`;
+  } else if (!pitchGatePassed) {
+    reason = `Pitch mismatch: median ${medFreq.toFixed(1)} Hz (${medGaussZ.toFixed(2)}σ) falls outside ${model.speakerLabel}'s band (${lowHz}–${highHz} Hz).`;
+  } else if (timbrePassed < REQUIRED_TIMBRE_FACTORS) {
+    reason = `Voiceprint rejected: only ${timbrePassed}/8 vocal-tract timbre factors matched (${passedFactors}/${TOTAL_FACTORS} total; ≥${REQUIRED_TIMBRE_FACTORS}/8 timbre & ≥${REQUIRED_FACTORS}/${TOTAL_FACTORS} required).`;
   } else {
-    reason = `Access denied: only ${passedFactors}/${TOTAL_FACTORS} factors passed (≥${REQUIRED_FACTORS}/${TOTAL_FACTORS} required; median ${medFreq.toFixed(2)} Hz vs ${lowHz}–${highHz} Hz).`;
+    reason = `Access denied: only ${passedFactors}/${TOTAL_FACTORS} factors passed (≥${REQUIRED_FACTORS}/${TOTAL_FACTORS} required).`;
   }
 
   return {
@@ -1060,21 +993,14 @@ export function verifyVoiceFrames(
     checks: {
       enoughFrames,
       clarityPassed,
-      frameRatioPassed: frameMatchRatio >= (useHybridMode ? 0.65 : 0.72),
+      frameRatioPassed: frameMatchRatio >= 0.55,
       medianSvmPassed,
-      medianGaussianPassed: medGaussZ <= (useHybridMode ? 1.9 : 1.8),
+      medianGaussianPassed: medGaussZ <= 2.15,
     },
     sampleEvaluations: evaluations.slice(0, 25),
   };
 }
 
-/**
- * Parses pitch CSVs in both formats:
- * - pranav_voice.csv (time_s, frequency_hz, note, cents_from_nearest, clarity, a4_hz)
- * - mehul_audio.csv  (time_s, frequency_hz, note, cents, type)
- * When a `type` column exists and contains `fundamental` rows, `peak` (hum/harmonic)
- * rows are automatically ignored so the pitch band stays tight.
- */
 export function parseVoiceCsv(csvText: string): VoiceFrameInput[] {
   const cleanedText = csvText.replace(/^\uFEFF/, '');
   const lines = cleanedText.split(/\r?\n/).filter((l) => l.trim().length > 0);

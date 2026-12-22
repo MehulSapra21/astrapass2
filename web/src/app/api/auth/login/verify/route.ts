@@ -9,6 +9,7 @@ import {
 } from '@/lib/auth';
 import {
   getModelSummary,
+  pickChallengePhrase,
   VOICE_MODEL,
   type VoiceModelConfig,
 } from '@/lib/ivrVoiceVerify';
@@ -76,16 +77,17 @@ export async function POST(request: Request) {
       role: user.role,
     };
 
-    // If this account has an IVR dataset linked, enforce Phase 2 IVR before creating session
     if (user.ivr_enabled) {
+      const challengePhrase = pickChallengePhrase();
       await clearSession();
-      await createPendingIvrSession(sessionUser);
+      await createPendingIvrSession(sessionUser, challengePhrase);
 
       const userModel = (user.ivr_voice_model as VoiceModelConfig | null) || VOICE_MODEL;
 
       return NextResponse.json({
         verified: true,
         requiresIvr: true,
+        challengePhrase,
         ivrModelInfo: getModelSummary(userModel),
         user,
       });

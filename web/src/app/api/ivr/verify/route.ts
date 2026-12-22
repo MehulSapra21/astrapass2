@@ -77,6 +77,7 @@ export async function POST(request: Request) {
     const caseId = typeof body?.caseId === 'string' ? body.caseId : undefined;
     const loginGate = body?.loginGate === true;
     const acousticSignature = (body?.acousticSignature || null) as AcousticSignature | null;
+    const transcript = typeof body?.transcript === 'string' ? body.transcript : '';
 
     if (mode !== 'live') {
       return NextResponse.json(
@@ -87,7 +88,7 @@ export async function POST(request: Request) {
 
     if (rawFrames.length === 0) {
       return NextResponse.json(
-        { error: 'No voiced audio frames captured. Speak clearly into the microphone.' },
+        { error: 'No voiced audio frames captured. Speak the phrase clearly into the microphone.' },
         { status: 400 }
       );
     }
@@ -116,7 +117,7 @@ export async function POST(request: Request) {
       return NextResponse.json(
         {
           error:
-            'This account does not have a saved vocal-tract voiceprint. Please re-enroll with your CSV and 3-second voice recording.',
+            'This account does not have a saved vocal-tract voiceprint. Please re-enroll with your CSV and voice recording.',
         },
         { status: 400 }
       );
@@ -124,12 +125,20 @@ export async function POST(request: Request) {
 
     if (!acousticSignature || acousticSignature.mfcc?.length !== 12) {
       return NextResponse.json(
-        { error: 'Could not extract a clear vocal-tract signature. Speak clearly for 3 seconds.' },
+        { error: 'Could not extract a clear vocal-tract signature. Speak clearly and retry.' },
         { status: 400 }
       );
     }
 
-    const result = verifyVoiceFrames(rawFrames, 'live', userModel, acousticSignature);
+    const expectedPhrase = pendingUser ? pendingUser.ivrPhrase : null;
+    const result = verifyVoiceFrames(
+      rawFrames,
+      'live',
+      userModel,
+      acousticSignature,
+      expectedPhrase,
+      transcript
+    );
 
     if (
       caseId &&
@@ -148,7 +157,8 @@ export async function POST(request: Request) {
             : 'IVR_VOICE_ACCESS_DENIED',
           details: {
             speaker_profile: result.speakerLabel,
-            biometric_mode: result.biometricMode,
+            challenge_phrase: expectedPhrase,
+            phrase_matched: result.phraseMatched,
             factors_passed: `${result.passedFactors}/${result.totalFactors}`,
             timbre_passed: `${result.timbrePassed}/${result.timbreTotal}`,
             pitch_gate_passed: result.pitchGatePassed,
@@ -164,7 +174,12 @@ export async function POST(request: Request) {
     let sessionGranted = false;
     if (result.verified && pendingUser) {
       await clearPendingIvrSession();
-      await createSession(pendingUser);
+      await createSession({
+        id: pendingUser.id,
+        username: pendingUser.username,
+        full_name: pendingUser.full_name,
+        role: pendingUser.role,
+      });
       sessionGranted = true;
     }
 
