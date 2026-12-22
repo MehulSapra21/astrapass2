@@ -12,6 +12,7 @@ import { supabaseAdmin } from '@/lib/supabase';
 import {
   verifyVoiceFrames,
   VOICE_MODEL,
+  type AcousticSignature,
   type IvrVerificationMode,
   type VoiceFrameInput,
   type VoiceModelConfig,
@@ -75,6 +76,7 @@ export async function POST(request: Request) {
       body?.mode === 'csv' || body?.mode === 'manual' ? body.mode : 'live';
     const caseId = typeof body?.caseId === 'string' ? body.caseId : undefined;
     const loginGate = body?.loginGate === true;
+    const acousticSignature = (body?.acousticSignature || null) as AcousticSignature | null;
 
     if (rawFrames.length === 0) {
       return NextResponse.json(
@@ -100,13 +102,11 @@ export async function POST(request: Request) {
       );
     }
 
-    // Load the user's linked dataset model (falls back to VOICE_MODEL if none)
     const targetUserId = pendingUser?.id || activeUser?.id;
     const model = targetUserId ? await loadUserVoiceModel(targetUserId) : VOICE_MODEL;
 
-    const result = verifyVoiceFrames(rawFrames, mode, model);
+    const result = verifyVoiceFrames(rawFrames, mode, model, acousticSignature);
 
-    // Optional: append to Supabase custody ledger if checking inside a case
     if (
       caseId &&
       activeUser &&
@@ -124,10 +124,10 @@ export async function POST(request: Request) {
             : 'IVR_VOICE_ACCESS_DENIED',
           details: {
             speaker_profile: result.speakerLabel,
-            mode: result.mode,
+            biometric_mode: result.biometricMode,
+            factors_passed: `${result.passedFactors}/${result.totalFactors}`,
+            timbre_passed: `${result.timbrePassed}/${result.timbreTotal}`,
             median_freq_hz: result.medianFreqHz,
-            frame_match_ratio: result.frameMatchRatio,
-            confidence_score: result.confidenceScore,
             verdict: result.verdict,
           },
         });
@@ -136,7 +136,6 @@ export async function POST(request: Request) {
       }
     }
 
-    // Complete Phase 2 of login by upgrading pending_ivr -> full session
     let sessionGranted = false;
     if (result.verified && pendingUser) {
       await clearPendingIvrSession();
@@ -154,6 +153,7 @@ export async function POST(request: Request) {
         verified: true,
         speaker: result.speakerLabel,
         score: result.confidenceScore,
+        passedFactors: result.passedFactors,
         medianFreqHz: result.medianFreqHz,
         verifiedAt: new Date().toISOString(),
       })

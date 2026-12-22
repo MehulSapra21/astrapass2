@@ -2,11 +2,22 @@ import { NextResponse } from 'next/server';
 import { verifyRegistrationResponse } from '@simplewebauthn/server';
 import { supabaseAdmin } from '@/lib/supabase';
 import { createSession, getWebAuthnConfig } from '@/lib/auth';
-import { buildUserVoiceModelFromCsv, type VoiceModelConfig } from '@/lib/ivrVoiceVerify';
+import {
+  buildUserVoiceModelFromCsv,
+  type AcousticSignature,
+  type VoiceModelConfig,
+} from '@/lib/ivrVoiceVerify';
 
 export async function POST(request: Request) {
   try {
-    const { username, credential, ivrEnabled, ivrCsvText, ivrFileName } = await request.json();
+    const {
+      username,
+      credential,
+      ivrEnabled,
+      ivrCsvText,
+      ivrFileName,
+      ivrAcousticProfile,
+    } = await request.json();
     const cleanUsername = username?.trim().toLowerCase();
 
     const { data: user } = await supabaseAdmin
@@ -19,7 +30,6 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'No active registration challenge found.' }, { status: 400 });
     }
 
-    // Validate optional IVR dataset before committing the authenticator
     let voiceModel: VoiceModelConfig | null = null;
     if (ivrEnabled) {
       if (typeof ivrCsvText !== 'string' || !ivrCsvText.trim()) {
@@ -28,13 +38,24 @@ export async function POST(request: Request) {
           { status: 400 }
         );
       }
+
+      const validAcoustic: AcousticSignature | null =
+        ivrAcousticProfile &&
+        Array.isArray(ivrAcousticProfile.mfcc) &&
+        ivrAcousticProfile.mfcc.length === 12 &&
+        Array.isArray(ivrAcousticProfile.formantDiffs) &&
+        ivrAcousticProfile.formantDiffs.length === 15
+          ? (ivrAcousticProfile as AcousticSignature)
+          : null;
+
       try {
         voiceModel = buildUserVoiceModelFromCsv(
           ivrCsvText,
           user.full_name,
           typeof ivrFileName === 'string' && ivrFileName.trim()
             ? ivrFileName.trim()
-            : 'voice_dataset.csv'
+            : 'voice_dataset.csv',
+          validAcoustic
         );
       } catch (csvErr) {
         const msg = csvErr instanceof Error ? csvErr.message : 'Invalid voice dataset CSV.';
@@ -68,15 +89,13 @@ export async function POST(request: Request) {
 
     if (saveErr) throw saveErr;
 
-    const userUpdate: Record<string, unknown> = {
-      current_challenge: null,
-      ivr_enabled: Boolean(ivrEnabled),
-      ivr_voice_model: ivrEnabled ? voiceModel : null,
-    };
-
     const { error: updateErr } = await supabaseAdmin
       .from('users')
-      .update(userUpdate)
+      .update({
+        current_challenge: null,
+        ivr_enabled: Boolean(ivrEnabled),
+        ivr_voice_model: ivrEnabled ? voiceModel : null,
+      })
       .eq('id', user.id);
 
     if (updateErr) throw updateErr;
@@ -91,6 +110,7 @@ export async function POST(request: Request) {
     return NextResponse.json({
       verified: true,
       ivrLinked: Boolean(ivrEnabled),
+      timbreEnrolled: Boolean(voiceModel?.acousticProfile),
       user,
     });
   } catch (err: unknown) {

@@ -16,10 +16,14 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import {
+  aggregateAcousticSignature,
   detectPitchAndClarity,
+  extractAcousticFrame,
   getModelSummary,
   parseVoiceCsv,
   VOICE_MODEL,
+  type AcousticFrameFeatures,
+  type AcousticSignature,
   type IvrModelSummary,
   type IvrVerificationMode,
   type IvrVerificationResult,
@@ -55,7 +59,6 @@ export default function IvrVerifyModal({
   const refMinHz = activeModel.acceptedBandHz[0];
   const refMaxHz = activeModel.acceptedBandHz[1];
   const refMedianHz = activeModel.referenceMedianHz;
-  const cvMetrics = activeModel.cvMetrics;
 
   const [tab, setTab] = useState<IvrVerificationMode>('live');
   const [recording, setRecording] = useState(false);
@@ -72,17 +75,13 @@ export default function IvrVerifyModal({
   const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const rafRef = useRef<number | null>(null);
-  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const capturedRef = useRef<VoiceFrameInput[]>([]);
+  const acousticRef = useRef<AcousticFrameFeatures[]>([]);
 
   function releaseMicResources() {
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
-    }
-    if (timerRef.current !== null) {
-      clearInterval(timerRef.current);
-      timerRef.current = null;
     }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
@@ -108,7 +107,11 @@ export default function IvrVerifyModal({
 
   if (!open) return null;
 
-  async function submitVerification(frames: VoiceFrameInput[], mode: IvrVerificationMode) {
+  async function submitVerification(
+    frames: VoiceFrameInput[],
+    mode: IvrVerificationMode,
+    acousticSignature: AcousticSignature | null = null
+  ) {
     setBusy(true);
     setError(null);
     setResult(null);
@@ -116,7 +119,7 @@ export default function IvrVerifyModal({
       const res = await fetch('/api/ivr/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ frames, mode, caseId, loginGate }),
+        body: JSON.stringify({ frames, mode, caseId, loginGate, acousticSignature }),
       });
       const data = await res.json();
       if (data?.verdict) {
@@ -141,6 +144,7 @@ export default function IvrVerifyModal({
     setLiveHz(null);
     setLiveClarity(null);
     capturedRef.current = [];
+    acousticRef.current = [];
 
     if (!navigator.mediaDevices?.getUserMedia) {
       setError('Microphone API is unavailable in this browser. Use the CSV Upload or Manual Hz tab.');
@@ -164,8 +168,9 @@ export default function IvrVerifyModal({
       analyser.fftSize = 2048;
       source.connect(analyser);
 
-      const buffer = new Float32Array(analyser.fftSize);
-      const durationMs = 3000;
+      const timeBuf = new Float32Array(analyser.fftSize);
+      const freqDbBuf = new Float32Array(analyser.frequencyBinCount);
+      const durationMs = 3200;
       const startTime = Date.now();
       let lastSampleTime = 0;
       setRecording(true);
@@ -177,8 +182,8 @@ export default function IvrVerifyModal({
 
         if (now - lastSampleTime >= 40) {
           lastSampleTime = now;
-          analyser.getFloatTimeDomainData(buffer);
-          const pitch = detectPitchAndClarity(buffer, audioCtx.sampleRate);
+          analyser.getFloatTimeDomainData(timeBuf);
+          const pitch = detectPitchAndClarity(timeBuf, audioCtx.sampleRate);
           if (pitch) {
             setLiveHz(Number(pitch.frequency_hz.toFixed(1)));
             setLiveClarity(Number(pitch.clarity.toFixed(3)));
@@ -188,6 +193,16 @@ export default function IvrVerifyModal({
                 clarity: pitch.clarity,
                 time_s: elapsed / 1000,
               });
+
+              analyser.getFloatFrequencyData(freqDbBuf);
+              const acousticFrame = extractAcousticFrame(
+                freqDbBuf,
+                audioCtx.sampleRate,
+                analyser.fftSize
+              );
+              if (acousticFrame) {
+                acousticRef.current.push(acousticFrame);
+              }
               setCapturedCount(capturedRef.current.length);
             }
           }
@@ -198,7 +213,8 @@ export default function IvrVerifyModal({
         } else {
           stopMic();
           setProgress(100);
-          submitVerification(capturedRef.current, 'live');
+          const sig = aggregateAcousticSignature(acousticRef.current);
+          submitVerification(capturedRef.current, 'live', sig);
         }
       };
 
@@ -229,7 +245,7 @@ export default function IvrVerifyModal({
           setError('No valid frequency rows found in this CSV file.');
           return;
         }
-        submitVerification(frames, 'csv');
+        submitVerification(frames, 'csv', null);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Failed to parse CSV file.');
       }
@@ -251,7 +267,7 @@ export default function IvrVerifyModal({
     }
 
     const frames: VoiceFrameInput[] = nums.map((f) => ({ frequency_hz: f }));
-    submitVerification(frames, 'manual');
+    submitVerification(frames, 'manual', null);
   }
 
   const bandLeft = hzToGaugePct(refMinHz);
@@ -275,13 +291,21 @@ export default function IvrVerifyModal({
             <div>
               <h2 className="text-base font-bold text-slate-100">
                 {loginGate
-                  ? 'Phase 2 of 2: IVR Voice-Match Login'
-                  : 'IVR Voice-Match Biometric Gate'}
+                  ? 'Phase 2 of 2: 12-Factor IVR Voice Login'
+                  : '12-Factor IVR Biometric Gate'}
               </h2>
               <p className="text-xs text-slate-400">
-                Profile: <span className="font-semibold text-slate-200">{activeModel.speakerLabel}</span>{' '}
-                (<span className="font-mono text-emerald-300">{activeModel.sourceCsv}</span>) ·{' '}
-                Accepted Band: <span className="font-mono">{refMinHz}–{refMaxHz} Hz</span>
+                Profile:{' '}
+                <span className="font-semibold text-slate-200">{activeModel.speakerLabel}</span> ·{' '}
+                {activeModel.hasAcousticProfile ? (
+                  <span className="text-emerald-300 font-semibold">
+                    Hybrid Pitch + MFCC Timbre (≥7/12 + ≥4/8 Timbre)
+                  </span>
+                ) : (
+                  <span className="text-amber-300 font-semibold">
+                    Pitch-Only CSV Mode (≥7/12)
+                  </span>
+                )}
               </p>
             </div>
           </div>
@@ -304,52 +328,22 @@ export default function IvrVerifyModal({
             <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
               <span>
-                Phase 1 FIDO2 Passkey verified. Complete IVR voice verification to unlock the vault.
+                Phase 1 FIDO2 Passkey verified. Clear at least 7 of 12 voice factors to unlock the
+                vault.
               </span>
             </div>
           )}
 
-          {/* Model Health Strip */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
-            <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
-              <p className="text-[10px] uppercase tracking-wider text-slate-500">Train Acc</p>
-              <p className="font-mono text-sm font-bold text-slate-200">
-                {(cvMetrics.trainAcceptRate * 100).toFixed(1)}%
-              </p>
-            </div>
-            <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
-              <p className="text-[10px] uppercase tracking-wider text-slate-500">5-Fold CV</p>
-              <p className="font-mono text-sm font-bold text-emerald-400">
-                {(cvMetrics.cvValAcceptRate * 100).toFixed(1)}%
-              </p>
-            </div>
-            <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
-              <p className="text-[10px] uppercase tracking-wider text-slate-500">Fit Gap</p>
-              <p className="font-mono text-sm font-bold text-emerald-300">
-                {Math.abs(cvMetrics.generalizationGap * 100).toFixed(2)}%
-              </p>
-            </div>
-            <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
-              <p className="text-[10px] uppercase tracking-wider text-slate-500">Impostor FAR</p>
-              <p className="font-mono text-sm font-bold text-sky-400">
-                {(cvMetrics.impostorFar * 100).toFixed(2)}%
-              </p>
-            </div>
-          </div>
-
           {/* Pitch Band Gauge */}
           <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
             <div className="flex items-center justify-between text-[11px] text-slate-400">
-              <span>Frequency Match Manifold ({GAUGE_MIN}–{GAUGE_MAX} Hz)</span>
-              <span className="font-mono text-emerald-400">
-                Ref Median: {refMedianHz} Hz
-              </span>
+              <span>Pitch Manifold ({refMinHz}–{refMaxHz} Hz)</span>
+              <span className="font-mono text-emerald-400">Ref Median: {refMedianHz} Hz</span>
             </div>
             <div className="relative h-4 rounded-full bg-slate-800 overflow-hidden">
               <div
                 className="absolute top-0 bottom-0 bg-emerald-500/40 border-x border-emerald-400"
                 style={{ left: `${bandLeft}%`, width: `${bandWidth}%` }}
-                title={`Authorized band: ${refMinHz}–${refMaxHz} Hz`}
               />
               {markerHz !== null && (
                 <div
@@ -361,7 +355,6 @@ export default function IvrVerifyModal({
                       : 'bg-amber-300'
                   }`}
                   style={{ left: `${hzToGaugePct(markerHz)}%` }}
-                  title={`Measured: ${markerHz} Hz`}
                 />
               )}
             </div>
@@ -408,11 +401,14 @@ export default function IvrVerifyModal({
           {/* Tab Panel: Live Mic */}
           {tab === 'live' && (
             <div className="p-5 rounded-xl bg-slate-950/70 border border-slate-800 text-center space-y-4">
-              <p className="text-xs text-slate-400">
-                Click Start and speak a steady phrase for 3 seconds. Pitch &amp; clarity are
-                extracted locally using normalized autocorrelation (MPM) and matched against the
-                One-Class SVM + Regularized Gaussian model.
-              </p>
+              <div className="space-y-1">
+                <p className="text-[11px] uppercase tracking-wider text-slate-400">
+                  Speak clearly in your normal voice for 3 seconds:
+                </p>
+                <p className="font-mono text-sm font-bold text-emerald-300">
+                  &quot;AstraPass forensic vault verification&quot;
+                </p>
+              </div>
 
               <div className="flex items-center justify-center gap-6 text-xs font-mono">
                 <div className="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800">
@@ -454,7 +450,7 @@ export default function IvrVerifyModal({
                     ) : (
                       <Mic className="w-4 h-4" />
                     )}
-                    {busy ? 'Verifying...' : 'Start 3-Second IVR Voice Check'}
+                    {busy ? 'Evaluating 12 Factors...' : 'Start 3-Second Voice Check'}
                   </button>
                 ) : (
                   <button
@@ -462,7 +458,8 @@ export default function IvrVerifyModal({
                     onClick={() => {
                       stopMic();
                       if (capturedRef.current.length > 0) {
-                        submitVerification(capturedRef.current, 'live');
+                        const sig = aggregateAcousticSignature(acousticRef.current);
+                        submitVerification(capturedRef.current, 'live', sig);
                       }
                     }}
                     className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-red-600 hover:bg-red-500 text-sm font-semibold transition"
@@ -480,9 +477,7 @@ export default function IvrVerifyModal({
             <div className="p-5 rounded-xl bg-slate-950/70 border border-dashed border-slate-700 text-center space-y-3">
               <Upload className="w-7 h-7 text-emerald-400 mx-auto" />
               <p className="text-xs text-slate-300 font-medium">
-                Upload a pitch frequency table (<span className="font-mono">.csv</span> with{' '}
-                <span className="font-mono text-emerald-300">frequency_hz</span> &amp;{' '}
-                <span className="font-mono text-emerald-300">clarity</span> columns)
+                Upload a pitch frequency table (<span className="font-mono">.csv</span>)
               </p>
               <label className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold cursor-pointer transition">
                 <Upload className="w-3.5 h-3.5" />
@@ -537,14 +532,7 @@ export default function IvrVerifyModal({
                     onClick={() => setManualInput('142.0, 145.5, 139.2, 148.1')}
                     className="px-2.5 py-1 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 text-[11px] hover:bg-red-500/20"
                   >
-                    Try Male Impostor (~144 Hz)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setManualInput('205.0, 212.4, 198.7, 215.2')}
-                    className="px-2.5 py-1 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 text-[11px] hover:bg-red-500/20"
-                  >
-                    Try High Pitch (~208 Hz)
+                    Try Impostor (~144 Hz)
                   </button>
                 </div>
                 <button
@@ -571,7 +559,7 @@ export default function IvrVerifyModal({
             </div>
           )}
 
-          {/* Verification Result */}
+          {/* 12-Factor Verification Result */}
           {result && (
             <div
               className={`p-5 rounded-xl border space-y-3 ${
@@ -598,73 +586,50 @@ export default function IvrVerifyModal({
                         : 'TRESPASS BLOCKED — VOICE MISMATCH'}
                     </p>
                     <p className="text-[11px] text-slate-400">
-                      Model: {result.modelName}
+                      {result.biometricMode === 'hybrid_12'
+                        ? `Hybrid Mode · Timbre Gate: ${result.timbrePassed}/${result.timbreTotal} (≥4 required)`
+                        : 'Strict 12-Factor Pitch Mode'}
                     </p>
                   </div>
                 </div>
                 <span
-                  className={`font-mono text-lg font-extrabold px-3 py-1 rounded-lg border ${
+                  className={`font-mono text-base font-extrabold px-3 py-1 rounded-lg border ${
                     result.verified
                       ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
                       : 'bg-red-500/15 border-red-500/40 text-red-300'
                   }`}
                 >
-                  {result.confidenceScore}%
+                  {result.passedFactors}/{result.totalFactors} Passed
                 </span>
               </div>
 
               <p className="text-xs text-slate-200 leading-relaxed">{result.reason}</p>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                <div className="p-2 rounded-lg bg-slate-950/70 border border-slate-800">
-                  <p className="text-[10px] text-slate-500 uppercase">Median Pitch</p>
-                  <p className="font-mono font-bold text-slate-200">{result.medianFreqHz} Hz</p>
+              {/* 12-Factor Breakdown Grid */}
+              {result.factors && result.factors.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
+                  {result.factors.map((f) => (
+                    <div
+                      key={f.id}
+                      className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-[11px] ${
+                        f.passed
+                          ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                          : 'bg-red-500/10 border-red-500/30 text-red-200'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-1.5 truncate">
+                        {f.passed ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        ) : (
+                          <XCircle className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                        )}
+                        <span className="truncate">{f.label}</span>
+                      </span>
+                      <span className="font-mono text-[10px] opacity-80 shrink-0">{f.detail}</span>
+                    </div>
+                  ))}
                 </div>
-                <div className="p-2 rounded-lg bg-slate-950/70 border border-slate-800">
-                  <p className="text-[10px] text-slate-500 uppercase">Frames Matched</p>
-                  <p className="font-mono font-bold text-slate-200">
-                    {result.matchedFrames}/{result.validVoicedFrames} (
-                    {(result.frameMatchRatio * 100).toFixed(0)}%)
-                  </p>
-                </div>
-                <div className="p-2 rounded-lg bg-slate-950/70 border border-slate-800">
-                  <p className="text-[10px] text-slate-500 uppercase">SVM Margin</p>
-                  <p className="font-mono font-bold text-slate-200">
-                    {result.medianSvmDecision >= 0 ? '+' : ''}
-                    {result.medianSvmDecision.toFixed(4)}
-                  </p>
-                </div>
-                <div className="p-2 rounded-lg bg-slate-950/70 border border-slate-800">
-                  <p className="text-[10px] text-slate-500 uppercase">Gaussian z-score</p>
-                  <p className="font-mono font-bold text-slate-200">
-                    {result.medianGaussianZ.toFixed(2)}σ
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap gap-3 pt-1 text-[11px]">
-                {[
-                  { label: 'Voiced Frames', ok: result.checks.enoughFrames },
-                  { label: 'Clarity Gate', ok: result.checks.clarityPassed },
-                  { label: 'Match Ratio ≥ 60%', ok: result.checks.frameRatioPassed },
-                  { label: 'SVM Boundary', ok: result.checks.medianSvmPassed },
-                  { label: 'Gaussian Band', ok: result.checks.medianGaussianPassed },
-                ].map((chk) => (
-                  <span
-                    key={chk.label}
-                    className={`inline-flex items-center gap-1 ${
-                      chk.ok ? 'text-emerald-300' : 'text-red-300'
-                    }`}
-                  >
-                    {chk.ok ? (
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                    ) : (
-                      <XCircle className="w-3.5 h-3.5" />
-                    )}
-                    {chk.label}
-                  </span>
-                ))}
-              </div>
+              )}
             </div>
           )}
         </div>
