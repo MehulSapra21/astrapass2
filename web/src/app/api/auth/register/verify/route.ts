@@ -2,10 +2,11 @@ import { NextResponse } from 'next/server';
 import { verifyRegistrationResponse } from '@simplewebauthn/server';
 import { supabaseAdmin } from '@/lib/supabase';
 import { createSession, getWebAuthnConfig } from '@/lib/auth';
+import { buildUserVoiceModelFromCsv, type VoiceModelConfig } from '@/lib/ivrVoiceVerify';
 
 export async function POST(request: Request) {
   try {
-    const { username, credential } = await request.json();
+    const { username, credential, ivrEnabled, ivrCsvText, ivrFileName } = await request.json();
     const cleanUsername = username?.trim().toLowerCase();
 
     const { data: user } = await supabaseAdmin
@@ -16,6 +17,29 @@ export async function POST(request: Request) {
 
     if (!user || !user.current_challenge) {
       return NextResponse.json({ error: 'No active registration challenge found.' }, { status: 400 });
+    }
+
+    // Validate optional IVR dataset before committing the authenticator
+    let voiceModel: VoiceModelConfig | null = null;
+    if (ivrEnabled) {
+      if (typeof ivrCsvText !== 'string' || !ivrCsvText.trim()) {
+        return NextResponse.json(
+          { error: 'Please upload a valid voice dataset CSV to enable IVR.' },
+          { status: 400 }
+        );
+      }
+      try {
+        voiceModel = buildUserVoiceModelFromCsv(
+          ivrCsvText,
+          user.full_name,
+          typeof ivrFileName === 'string' && ivrFileName.trim()
+            ? ivrFileName.trim()
+            : 'voice_dataset.csv'
+        );
+      } catch (csvErr) {
+        const msg = csvErr instanceof Error ? csvErr.message : 'Invalid voice dataset CSV.';
+        return NextResponse.json({ error: msg }, { status: 400 });
+      }
     }
 
     const { rpID, origin } = getWebAuthnConfig(request);
@@ -44,10 +68,18 @@ export async function POST(request: Request) {
 
     if (saveErr) throw saveErr;
 
-    await supabaseAdmin
+    const userUpdate: Record<string, unknown> = {
+      current_challenge: null,
+      ivr_enabled: Boolean(ivrEnabled),
+      ivr_voice_model: ivrEnabled ? voiceModel : null,
+    };
+
+    const { error: updateErr } = await supabaseAdmin
       .from('users')
-      .update({ current_challenge: null })
+      .update(userUpdate)
       .eq('id', user.id);
+
+    if (updateErr) throw updateErr;
 
     await createSession({
       id: user.id,
@@ -56,7 +88,11 @@ export async function POST(request: Request) {
       role: user.role,
     });
 
-    return NextResponse.json({ verified: true, user });
+    return NextResponse.json({
+      verified: true,
+      ivrLinked: Boolean(ivrEnabled),
+      user,
+    });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Registration verification failed';
     return NextResponse.json({ error: message }, { status: 500 });

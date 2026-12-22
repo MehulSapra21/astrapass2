@@ -1,0 +1,366 @@
+{
+  "selectedModel": {
+    "nu": 0.05,
+    "gamma": 0.05,
+    "train_accept_rate": 0.9322,
+    "cv_val_accept_rate": 0.9318,
+    "cv_val_std": 0.0628,
+    "generalization_gap": 0.0004,
+    "impostor_far": 0.0,
+    "impostor_rejection_rate": 1.0,
+    "balanced_accuracy": 0.9659,
+    "accepted_islands": 1,
+    "accepted_range_hz": [
+      106.35,
+      122.55
+    ],
+    "per_band_far": {
+      "deep_bass_65_88hz": 0.0,
+      "low_male_88_98hz": 0.0,
+      "near_low_98_103hz": 0.0,
+      "near_high_127_135hz": 0.0,
+      "mid_high_male_135_175hz": 0.0,
+      "female_180_265hz": 0.0
+    }
+  },
+  "utteranceEvaluation": {
+    "cv_fold_pass_rate": 1.0,
+    "cv_fold_match_ratios": [
+      0.8333,
+      1.0,
+      0.9167,
+      1.0,
+      0.9091
+    ],
+    "impostor_utterance_far": {
+      "deep_bass_82hz": {
+        "mean_hz": 82.0,
+        "false_accepts": 0,
+        "trials": 300,
+        "far": 0.0
+      },
+      "low_male_96hz": {
+        "mean_hz": 96.0,
+        "false_accepts": 0,
+        "trials": 300,
+        "far": 0.0
+      },
+      "slightly_low_101hz": {
+        "mean_hz": 101.0,
+        "false_accepts": 0,
+        "trials": 300,
+        "far": 0.0
+      },
+      "slightly_high_129hz": {
+        "mean_hz": 129.0,
+        "false_accepts": 0,
+        "trials": 300,
+        "far": 0.0
+      },
+      "average_male_140hz": {
+        "mean_hz": 140.0,
+        "false_accepts": 0,
+        "trials": 300,
+        "far": 0.0
+      },
+      "tenor_male_160hz": {
+        "mean_hz": 160.0,
+        "false_accepts": 0,
+        "trials": 300,
+        "far": 0.0
+      },
+      "female_210hz": {
+        "mean_hz": 210.0,
+        "false_accepts": 0,
+        "trials": 300,
+        "far": 0.0
+      }
+    }
+  },
+  "biasVarianceComparison": {
+    "underfit_gaussian": {
+      "z_threshold": 3.5,
+      "variance_multiplier": 2.5,
+      "train_accept_rate": 1.0,
+      "cv_val_accept_rate": 1.0,
+      "generalization_gap": 0.0,
+      "impostor_far": 0.6119,
+      "impostor_rejection_rate": 0.3881,
+      "balanced_accuracy": 0.694,
+      "accepted_range_hz": [
+        81.21,
+        155.85
+      ]
+    },
+    "underfit_svm": {
+      "nu": 0.02,
+      "gamma": 0.02,
+      "train_accept_rate": 0.9746,
+      "cv_val_accept_rate": 0.9485,
+      "cv_val_std": 0.0675,
+      "generalization_gap": 0.0262,
+      "impostor_far": 0.0,
+      "impostor_rejection_rate": 1.0,
+      "balanced_accuracy": 0.9742,
+      "accepted_islands": 1,
+      "accepted_range_hz": [
+        105.2,
+        123.25
+      ],
+      "per_band_far": {
+        "deep_bass_65_88hz": 0.0,
+        "low_male_88_98hz": 0.0,
+        "near_low_98_103hz": 0.0,
+        "near_high_127_135hz": 0.0,
+        "mid_high_male_135_175hz": 0.0,
+        "female_180_265hz": 0.0
+      }
+    },
+    "overfit_svm_high_gamma": {
+      "nu": 0.08,
+      "gamma": 25.0,
+      "train_accept_rate": 0.5844,
+      "cv_val_accept_rate": 0.4561,
+      "cv_val_std": 0.1195,
+      "generalization_gap": 0.1283,
+      "impostor_far": 0.0,
+      "impostor_rejection_rate": 1.0,
+      "balanced_accuracy": 0.728,
+      "accepted_islands": 15,
+      "accepted_range_hz": [
+        105.2,
+        123.25
+      ],
+      "per_band_far": {
+        "deep_bass_65_88hz": 0.0,
+        "low_male_88_98hz": 0.0,
+        "near_low_98_103hz": 0.0,
+        "near_high_127_135hz": 0.0,
+        "mid_high_male_135_175hz": 0.0,
+        "female_180_265hz": 0.0
+      }
+    },
+    "overfit_svm_high_nu": {
+      "nu": 0.35,
+      "gamma": 12.0,
+      "train_accept_rate": 0.5551,
+      "cv_val_accept_rate": 0.4212,
+      "cv_val_std": 0.1116,
+      "generalization_gap": 0.1338,
+      "impostor_far": 0.0,
+      "impostor_rejection_rate": 1.0,
+      "balanced_accuracy": 0.7106,
+      "accepted_islands": 9,
+      "accepted_range_hz": [
+        106.9,
+        119.3
+      ],
+      "per_band_far": {
+        "deep_bass_65_88hz": 0.0,
+        "low_male_88_98hz": 0.0,
+        "near_low_98_103hz": 0.0,
+        "near_high_127_135hz": 0.0,
+        "mid_high_male_135_175hz": 0.0,
+        "female_180_265hz": 0.0
+      }
+    },
+    "balanced_selected_svm": {
+      "nu": 0.05,
+      "gamma": 0.05,
+      "train_accept_rate": 0.9322,
+      "cv_val_accept_rate": 0.9318,
+      "cv_val_std": 0.0628,
+      "generalization_gap": 0.0004,
+      "impostor_far": 0.0,
+      "impostor_rejection_rate": 1.0,
+      "balanced_accuracy": 0.9659,
+      "accepted_islands": 1,
+      "accepted_range_hz": [
+        106.35,
+        122.55
+      ],
+      "per_band_far": {
+        "deep_bass_65_88hz": 0.0,
+        "low_male_88_98hz": 0.0,
+        "near_low_98_103hz": 0.0,
+        "near_high_127_135hz": 0.0,
+        "mid_high_male_135_175hz": 0.0,
+        "female_180_265hz": 0.0
+      }
+    }
+  },
+  "gaussianBandHz": [
+    103.07,
+    122.8
+  ],
+  "topCandidates": [
+    {
+      "nu": 0.05,
+      "gamma": 0.05,
+      "train_accept_rate": 0.9322,
+      "cv_val_accept_rate": 0.9318,
+      "cv_val_std": 0.0628,
+      "generalization_gap": 0.0004,
+      "impostor_far": 0.0,
+      "impostor_rejection_rate": 1.0,
+      "balanced_accuracy": 0.9659,
+      "accepted_islands": 1,
+      "accepted_range_hz": [
+        106.35,
+        122.55
+      ],
+      "per_band_far": {
+        "deep_bass_65_88hz": 0.0,
+        "low_male_88_98hz": 0.0,
+        "near_low_98_103hz": 0.0,
+        "near_high_127_135hz": 0.0,
+        "mid_high_male_135_175hz": 0.0,
+        "female_180_265hz": 0.0
+      }
+    },
+    {
+      "nu": 0.08,
+      "gamma": 0.1,
+      "train_accept_rate": 0.9364,
+      "cv_val_accept_rate": 0.9318,
+      "cv_val_std": 0.0628,
+      "generalization_gap": 0.0046,
+      "impostor_far": 0.0,
+      "impostor_rejection_rate": 1.0,
+      "balanced_accuracy": 0.9659,
+      "accepted_islands": 1,
+      "accepted_range_hz": [
+        106.9,
+        121.3
+      ],
+      "per_band_far": {
+        "deep_bass_65_88hz": 0.0,
+        "low_male_88_98hz": 0.0,
+        "near_low_98_103hz": 0.0,
+        "near_high_127_135hz": 0.0,
+        "mid_high_male_135_175hz": 0.0,
+        "female_180_265hz": 0.0
+      }
+    },
+    {
+      "nu": 0.08,
+      "gamma": 0.05,
+      "train_accept_rate": 0.9365,
+      "cv_val_accept_rate": 0.9318,
+      "cv_val_std": 0.0628,
+      "generalization_gap": 0.0047,
+      "impostor_far": 0.0,
+      "impostor_rejection_rate": 1.0,
+      "balanced_accuracy": 0.9659,
+      "accepted_islands": 1,
+      "accepted_range_hz": [
+        106.9,
+        121.3
+      ],
+      "per_band_far": {
+        "deep_bass_65_88hz": 0.0,
+        "low_male_88_98hz": 0.0,
+        "near_low_98_103hz": 0.0,
+        "near_high_127_135hz": 0.0,
+        "mid_high_male_135_175hz": 0.0,
+        "female_180_265hz": 0.0
+      }
+    },
+    {
+      "nu": 0.05,
+      "gamma": 0.1,
+      "train_accept_rate": 0.9407,
+      "cv_val_accept_rate": 0.9318,
+      "cv_val_std": 0.0628,
+      "generalization_gap": 0.0089,
+      "impostor_far": 0.0,
+      "impostor_rejection_rate": 1.0,
+      "balanced_accuracy": 0.9659,
+      "accepted_islands": 1,
+      "accepted_range_hz": [
+        106.35,
+        122.55
+      ],
+      "per_band_far": {
+        "deep_bass_65_88hz": 0.0,
+        "low_male_88_98hz": 0.0,
+        "near_low_98_103hz": 0.0,
+        "near_high_127_135hz": 0.0,
+        "mid_high_male_135_175hz": 0.0,
+        "female_180_265hz": 0.0
+      }
+    }
+  ],
+  "parityChecks": [
+    {
+      "freq_hz": 85.0,
+      "midi": 40.53637467,
+      "svm_decision": -1.8616032479,
+      "svm_accept": false,
+      "gauss_z": 7.5235254
+    },
+    {
+      "freq_hz": 98.0,
+      "midi": 43.00020157,
+      "svm_decision": -0.7203986979,
+      "svm_accept": false,
+      "gauss_z": 3.70394671
+    },
+    {
+      "freq_hz": 104.0,
+      "midi": 44.02896006,
+      "svm_decision": -0.1610785469,
+      "svm_accept": false,
+      "gauss_z": 2.1091009
+    },
+    {
+      "freq_hz": 107.5,
+      "midi": 44.60199763,
+      "svm_decision": 0.0679869706,
+      "svm_accept": true,
+      "gauss_z": 1.22074217
+    },
+    {
+      "freq_hz": 112.5,
+      "midi": 45.38905773,
+      "svm_decision": 0.2318357786,
+      "svm_accept": true,
+      "gauss_z": 0.00059233
+    },
+    {
+      "freq_hz": 118.0,
+      "midi": 46.21540003,
+      "svm_decision": 0.1892895951,
+      "svm_accept": true,
+      "gauss_z": 1.28045523
+    },
+    {
+      "freq_hz": 122.0,
+      "midi": 46.79253149,
+      "svm_decision": 0.0308738913,
+      "svm_accept": true,
+      "gauss_z": 2.17516054
+    },
+    {
+      "freq_hz": 126.0,
+      "midi": 47.35104252,
+      "svm_decision": -0.2085478059,
+      "svm_accept": false,
+      "gauss_z": 3.04099931
+    },
+    {
+      "freq_hz": 140.0,
+      "midi": 49.17507964,
+      "svm_decision": -1.2427785873,
+      "svm_accept": false,
+      "gauss_z": 5.86873584
+    },
+    {
+      "freq_hz": 210.0,
+      "midi": 56.19462965,
+      "svm_decision": -2.1333393131,
+      "svm_accept": false,
+      "gauss_z": 16.7508817
+    }
+  ]
+}

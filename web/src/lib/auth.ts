@@ -11,6 +11,9 @@ export interface SessionUser {
 }
 
 const COOKIE_NAME = 'astrapass_session';
+const PENDING_IVR_COOKIE = 'astrapass_pending_ivr';
+export const IVR_VERIFIED_COOKIE = 'astrapass_ivr_verified';
+
 const secret = new TextEncoder().encode(
   process.env.JWT_SECRET || 'fallback-dev-secret-change-me'
 );
@@ -53,6 +56,49 @@ export async function getSession(): Promise<SessionUser | null> {
 export async function clearSession() {
   const cookieStore = await cookies();
   cookieStore.delete(COOKIE_NAME);
+  cookieStore.delete(PENDING_IVR_COOKIE);
+  cookieStore.delete(IVR_VERIFIED_COOKIE);
+}
+
+export async function createPendingIvrSession(user: SessionUser) {
+  const token = await new SignJWT({ ...user, scope: 'pending_ivr' })
+    .setProtectedHeader({ alg: 'HS256' })
+    .setIssuedAt()
+    .setExpirationTime('5m')
+    .sign(secret);
+
+  const cookieStore = await cookies();
+  cookieStore.set(PENDING_IVR_COOKIE, token, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+    path: '/',
+    maxAge: 60 * 5,
+  });
+}
+
+export async function getPendingIvrSession(): Promise<SessionUser | null> {
+  const cookieStore = await cookies();
+  const token = cookieStore.get(PENDING_IVR_COOKIE)?.value;
+  if (!token) return null;
+
+  try {
+    const { payload } = await jwtVerify(token, secret);
+    if (payload.scope !== 'pending_ivr') return null;
+    return {
+      id: payload.id as string,
+      username: payload.username as string,
+      full_name: payload.full_name as string,
+      role: payload.role as UserRole,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function clearPendingIvrSession() {
+  const cookieStore = await cookies();
+  cookieStore.delete(PENDING_IVR_COOKIE);
 }
 
 /**

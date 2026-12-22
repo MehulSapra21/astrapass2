@@ -1,7 +1,17 @@
 import { NextResponse } from 'next/server';
 import { verifyAuthenticationResponse } from '@simplewebauthn/server';
 import { supabaseAdmin } from '@/lib/supabase';
-import { createSession, getWebAuthnConfig } from '@/lib/auth';
+import {
+  clearSession,
+  createPendingIvrSession,
+  createSession,
+  getWebAuthnConfig,
+} from '@/lib/auth';
+import {
+  getModelSummary,
+  VOICE_MODEL,
+  type VoiceModelConfig,
+} from '@/lib/ivrVoiceVerify';
 
 export async function POST(request: Request) {
   try {
@@ -59,14 +69,30 @@ export async function POST(request: Request) {
       .update({ current_challenge: null })
       .eq('id', user.id);
 
-    await createSession({
+    const sessionUser = {
       id: user.id,
       username: user.username,
       full_name: user.full_name,
       role: user.role,
-    });
+    };
 
-    return NextResponse.json({ verified: true, user });
+    // If this account has an IVR dataset linked, enforce Phase 2 IVR before creating session
+    if (user.ivr_enabled) {
+      await clearSession();
+      await createPendingIvrSession(sessionUser);
+
+      const userModel = (user.ivr_voice_model as VoiceModelConfig | null) || VOICE_MODEL;
+
+      return NextResponse.json({
+        verified: true,
+        requiresIvr: true,
+        ivrModelInfo: getModelSummary(userModel),
+        user,
+      });
+    }
+
+    await createSession(sessionUser);
+    return NextResponse.json({ verified: true, requiresIvr: false, user });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Login verification failed';
     return NextResponse.json({ error: message }, { status: 500 });
