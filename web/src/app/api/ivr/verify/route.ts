@@ -22,14 +22,14 @@ const secret = new TextEncoder().encode(
   process.env.JWT_SECRET || 'fallback-dev-secret-change-me'
 );
 
-async function loadUserVoiceModel(userId: string): Promise<VoiceModelConfig> {
+async function loadUserVoiceModel(userId: string): Promise<VoiceModelConfig | null> {
   const { data } = await supabaseAdmin
     .from('users')
     .select('ivr_voice_model')
     .eq('id', userId)
     .maybeSingle();
 
-  return (data?.ivr_voice_model as VoiceModelConfig | null) || VOICE_MODEL;
+  return (data?.ivr_voice_model as VoiceModelConfig | null) || null;
 }
 
 export async function GET() {
@@ -78,9 +78,16 @@ export async function POST(request: Request) {
     const loginGate = body?.loginGate === true;
     const acousticSignature = (body?.acousticSignature || null) as AcousticSignature | null;
 
+    if (mode !== 'live') {
+      return NextResponse.json(
+        { error: 'Live microphone recording is required for IVR verification.' },
+        { status: 400 }
+      );
+    }
+
     if (rawFrames.length === 0) {
       return NextResponse.json(
-        { error: 'No frequency frames provided for IVR verification.' },
+        { error: 'No voiced audio frames captured. Speak clearly into the microphone.' },
         { status: 400 }
       );
     }
@@ -103,9 +110,26 @@ export async function POST(request: Request) {
     }
 
     const targetUserId = pendingUser?.id || activeUser?.id;
-    const model = targetUserId ? await loadUserVoiceModel(targetUserId) : VOICE_MODEL;
+    const userModel = targetUserId ? await loadUserVoiceModel(targetUserId) : null;
 
-    const result = verifyVoiceFrames(rawFrames, mode, model, acousticSignature);
+    if (!userModel || !userModel.acousticProfile || userModel.acousticProfile.mfcc?.length !== 12) {
+      return NextResponse.json(
+        {
+          error:
+            'This account does not have a saved vocal-tract voiceprint. Please re-enroll with your CSV and 3-second voice recording.',
+        },
+        { status: 400 }
+      );
+    }
+
+    if (!acousticSignature || acousticSignature.mfcc?.length !== 12) {
+      return NextResponse.json(
+        { error: 'Could not extract a clear vocal-tract signature. Speak clearly for 3 seconds.' },
+        { status: 400 }
+      );
+    }
+
+    const result = verifyVoiceFrames(rawFrames, 'live', userModel, acousticSignature);
 
     if (
       caseId &&
@@ -127,6 +151,7 @@ export async function POST(request: Request) {
             biometric_mode: result.biometricMode,
             factors_passed: `${result.passedFactors}/${result.totalFactors}`,
             timbre_passed: `${result.timbrePassed}/${result.timbreTotal}`,
+            pitch_gate_passed: result.pitchGatePassed,
             median_freq_hz: result.medianFreqHz,
             verdict: result.verdict,
           },

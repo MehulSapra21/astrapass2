@@ -48,6 +48,16 @@ export async function POST(request: Request) {
           ? (ivrAcousticProfile as AcousticSignature)
           : null;
 
+      if (!validAcoustic) {
+        return NextResponse.json(
+          {
+            error:
+              'A 3-second live vocal-tract voiceprint is required when IVR login is enabled.',
+          },
+          { status: 400 }
+        );
+      }
+
       try {
         voiceModel = buildUserVoiceModelFromCsv(
           ivrCsvText,

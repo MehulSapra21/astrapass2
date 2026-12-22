@@ -20,7 +20,7 @@ import {
   aggregateAcousticSignature,
   detectPitchAndClarity,
   extractAcousticFrame,
-  parseVoiceCsv,
+  summarizeVoiceCsv,
   type AcousticFrameFeatures,
   type AcousticSignature,
   type IvrModelSummary,
@@ -35,7 +35,7 @@ export default function AuthPage() {
   const [fullName, setFullName] = useState('');
   const [role, setRole] = useState<Role>('officer');
 
-  // Optional IVR dataset + 3s vocal-tract timbre capture during registration
+  // Optional IVR dataset + mandatory 3s vocal-tract timbre capture when IVR is ticked
   const [enableIvrOnRegister, setEnableIvrOnRegister] = useState(false);
   const [ivrCsvText, setIvrCsvText] = useState<string | null>(null);
   const [ivrFileName, setIvrFileName] = useState<string | null>(null);
@@ -62,33 +62,13 @@ export default function AuthPage() {
     reader.onload = () => {
       try {
         const text = String(reader.result || '');
-        const frames = parseVoiceCsv(text);
-        const voiced = frames.filter(
-          (f) =>
-            Number.isFinite(f.frequency_hz) &&
-            f.frequency_hz >= 50 &&
-            f.frequency_hz <= 500 &&
-            (f.clarity === undefined || (f.clarity >= 0.5 && f.clarity <= 1.0))
-        );
-
-        if (voiced.length < 3) {
-          setIvrCsvText(null);
-          setIvrFileName(null);
-          setIvrCsvSummary(null);
-          setStatus({
-            type: 'error',
-            text: `Dataset needs at least 3 valid voiced frames (found ${voiced.length}).`,
-          });
-          return;
-        }
-
-        const freqs = voiced.map((f) => f.frequency_hz).sort((a, b) => a - b);
-        const mid = Math.floor(freqs.length / 2);
-        const med = freqs.length % 2 === 0 ? (freqs[mid - 1] + freqs[mid]) / 2 : freqs[mid];
+        const summary = summarizeVoiceCsv(text);
 
         setIvrCsvText(text);
         setIvrFileName(file.name);
-        setIvrCsvSummary(`${voiced.length} voiced frames · Median ${med.toFixed(2)} Hz`);
+        setIvrCsvSummary(
+          `${summary.voicedFrames} clean frames · Median ${summary.medianHz.toFixed(1)} Hz · Band ${summary.acceptedBandHz[0]}–${summary.acceptedBandHz[1]} Hz`
+        );
       } catch (err) {
         setIvrCsvText(null);
         setIvrFileName(null);
@@ -127,7 +107,7 @@ export default function AuthPage() {
       audioCtx = new AudioContext();
       const source = audioCtx.createMediaStreamSource(stream);
       const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 2048;
+      analyser.fftSize = 4096;
       source.connect(analyser);
 
       const timeBuf = new Float32Array(analyser.fftSize);
@@ -145,13 +125,20 @@ export default function AuthPage() {
           const elapsed = now - startTime;
           setTimbreProgress(Math.min(100, (elapsed / durationMs) * 100));
 
-          if (now - lastSampleTime >= 40) {
+          if (now - lastSampleTime >= 60) {
             lastSampleTime = now;
             analyser.getFloatTimeDomainData(timeBuf);
-            const pitch = detectPitchAndClarity(timeBuf, audioCtx!.sampleRate);
+            const pitch = detectPitchAndClarity(
+              timeBuf.subarray(0, 2048),
+              audioCtx!.sampleRate
+            );
             if (pitch && pitch.clarity >= 0.72) {
               analyser.getFloatFrequencyData(freqDbBuf);
-              const frame = extractAcousticFrame(freqDbBuf, audioCtx!.sampleRate, analyser.fftSize);
+              const frame = extractAcousticFrame(
+                freqDbBuf,
+                audioCtx!.sampleRate,
+                analyser.fftSize
+              );
               if (frame) collected.push(frame);
             }
           }
@@ -175,7 +162,7 @@ export default function AuthPage() {
       setIvrAcousticProfile(sig);
       setStatus({
         type: 'ok',
-        text: `Vocal-tract voiceprint captured (${sig.frameCount} voiced frames · Centroid ${sig.spectralCentroidHz.toFixed(0)} Hz).`,
+        text: `Vocal-tract voiceprint captured (${sig.frameCount} frames · Centroid ${sig.spectralCentroidHz.toFixed(0)} Hz).`,
       });
     } catch (err) {
       setStatus({
@@ -199,7 +186,12 @@ export default function AuthPage() {
     try {
       if (mode === 'register') {
         if (enableIvrOnRegister && !ivrCsvText) {
-          throw new Error('Please upload your voice dataset CSV before enrolling.');
+          throw new Error('Please upload your pitch dataset CSV before enrolling.');
+        }
+        if (enableIvrOnRegister && !ivrAcousticProfile) {
+          throw new Error(
+            'Please record your 3-second vocal-tract voiceprint before enrolling.'
+          );
         }
 
         const optRes = await fetch('/api/auth/register/options', {
@@ -230,9 +222,7 @@ export default function AuthPage() {
         setStatus({
           type: 'ok',
           text: verData.timbreEnrolled
-            ? 'Passkey + Hybrid 12-Factor Voiceprint linked! Redirecting...'
-            : verData.ivrLinked
-            ? 'Passkey enrolled & IVR dataset linked! Redirecting...'
+            ? 'Passkey + 12-Factor Voiceprint linked! Redirecting...'
             : 'Hardware passkey enrolled! Redirecting...',
         });
         router.push('/dashboard');
@@ -328,7 +318,7 @@ export default function AuthPage() {
               required
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              placeholder="e.g. officer_raj or judge_sharma"
+              placeholder="e.g. officer_mehul or judge_sharma"
               className="w-full px-3.5 py-2.5 rounded-lg bg-slate-950 border border-slate-800 focus:border-emerald-500 focus:outline-none text-sm"
             />
           </div>
@@ -344,7 +334,7 @@ export default function AuthPage() {
                   required
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
-                  placeholder="Inspector Raj Verma"
+                  placeholder="Inspector Mehul Sapra"
                   className="w-full px-3.5 py-2.5 rounded-lg bg-slate-950 border border-slate-800 focus:border-emerald-500 focus:outline-none text-sm"
                 />
               </div>
@@ -380,7 +370,7 @@ export default function AuthPage() {
                 </div>
               </div>
 
-              {/* Optional IVR Dataset + Timbre Enrollment */}
+              {/* Optional IVR Dataset + Mandatory 3s Timbre Capture */}
               <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
                 <label className="flex items-center justify-between gap-3 cursor-pointer">
                   <div className="flex items-center gap-2.5">
@@ -390,7 +380,7 @@ export default function AuthPage() {
                         Add 12-Factor IVR Voice Login (Optional)
                       </p>
                       <p className="text-[11px] text-slate-500">
-                        Upload pitch CSV + record 3s vocal-tract timbre print
+                        Requires pitch CSV + 3-second vocal-tract voiceprint
                       </p>
                     </div>
                   </div>
@@ -447,7 +437,7 @@ export default function AuthPage() {
                           ? 'Recording (3s)... Say "AstraPass forensic vault verification"'
                           : ivrAcousticProfile
                           ? `2. Voiceprint Captured (${ivrAcousticProfile.frameCount} frames) · Re-record`
-                          : '2. Record 3s Vocal-Tract Print (Blocks Same-Pitch Impostors)'}
+                          : '2. Record 3s Voiceprint (Required for IVR)'}
                       </button>
 
                       {recordingTimbre && (
@@ -521,7 +511,7 @@ export default function AuthPage() {
           } else if (!res.verified) {
             setStatus({
               type: 'error',
-              text: `IVR Denied (${res.passedFactors}/${res.totalFactors} factors). Retry to complete login.`,
+              text: `IVR Denied (${res.passedFactors}/${res.totalFactors} factors · Timbre ${res.timbrePassed}/8). Retry to complete login.`,
             });
           }
         }}
