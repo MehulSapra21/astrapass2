@@ -1,7 +1,7 @@
 'use client';
 
-import { useEffect, useState, useCallback, use } from 'react';
-import { useRouter } from 'next/navigation';
+import { useEffect, useState, useCallback, Suspense } from 'react';
+import { useRouter, useParams } from 'next/navigation';
 import Link from 'next/link';
 import {
   ArrowLeft,
@@ -66,12 +66,9 @@ interface CustodyLog {
   created_at: string;
 }
 
-export default function CaseDetailPage({
-  params,
-}: {
-  params: Promise<{ id: string }>;
-}) {
-  const { id } = use(params);
+function CaseDetailContent() {
+  const params = useParams();
+  const id = String(params.id);
   const router = useRouter();
 
   const [user, setUser] = useState<SessionUser | null>(null);
@@ -434,5 +431,19 @@ export default function CaseDetailPage({
         </section>
       </div>
     </main>
+  );
+}
+
+export default function CaseDetailPage() {
+  return (
+    <Suspense
+      fallback={
+        <main className="min-h-screen bg-slate-950 text-slate-300 flex items-center justify-center">
+          <Loader2 className="w-6 h-6 animate-spin text-emerald-400" />
+        </main>
+      }
+    >
+      <CaseDetailContent />
+    </Suspense>
   );
 }
