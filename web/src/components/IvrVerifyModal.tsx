@@ -578,9 +578,9 @@ export default function IvrVerifyModal({
                         : 'ACCESS DENIED — VERIFICATION FAILED'}
                     </p>
                     <p className="text-[11px] text-slate-400">
-                      Phrase: {result.phraseMatched ? 'MATCHED' : 'MISMATCH'} · Pitch Gate:{' '}
-                      {result.pitchGatePassed ? 'PASS' : 'FAIL'} · Timbre: {result.timbrePassed}/
-                      {result.timbreTotal} (≥4)
+                      Phrase: {result.phraseMatched ? 'MATCHED' : 'MISMATCH'} · Biometric Quorum:{' '}
+                      {result.passedFactors}/{result.totalFactors} (≥7 required) · Composite:{' '}
+                      {result.confidenceScore}%
                     </p>
                   </div>
                 </div>
