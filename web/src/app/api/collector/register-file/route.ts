@@ -2,7 +2,10 @@ import { NextResponse } from 'next/server';
 import { verifyCollectorToken } from '@/lib/auth';
 import { supabaseAdmin } from '@/lib/supabase';
 import { appendCustodyLog } from '@/lib/custody';
-import { analyzeEvidenceText } from '@/lib/evidenceAnalyzer';
+import {
+  analyzeEvidenceContent,
+  type ExtractedImageInput,
+} from '@/lib/evidenceAnalyzer';
 
 export async function POST(request: Request) {
   const auth = await verifyCollectorToken(request.headers.get('authorization'));
@@ -18,16 +21,30 @@ export async function POST(request: Request) {
     const extractedText =
       typeof body.extractedText === 'string' ? body.extractedText.trim() : '';
 
-    if (extractedText.length >= 15) {
+    const extractedImages: ExtractedImageInput[] = Array.isArray(body.extractedImages)
+      ? (body.extractedImages as ExtractedImageInput[])
+          .filter(
+            (img) =>
+              img &&
+              typeof img.mimeType === 'string' &&
+              typeof img.dataBase64 === 'string' &&
+              img.dataBase64.length > 0 &&
+              img.dataBase64.length <= 1_500_000
+          )
+          .slice(0, 3)
+      : [];
+
+    if (extractedText.length >= 15 || extractedImages.length > 0) {
       const { data: caseRow } = await supabaseAdmin
         .from('cases')
         .select('title, description')
         .eq('id', auth.caseId)
         .maybeSingle();
 
-      const analysis = await analyzeEvidenceText({
-        fileName: String(body.fileName || 'document'),
-        extractedText,
+      const analysis = await analyzeEvidenceContent({
+        fileName: String(body.fileName || 'file'),
+        extractedText: extractedText.length >= 15 ? extractedText : null,
+        extractedImages,
         caseTitle: caseRow?.title || undefined,
         caseDescription: caseRow?.description || undefined,
       });
@@ -73,6 +90,7 @@ export async function POST(request: Request) {
         flagged_reason: body.flaggedReason,
         evidence_flag: evidenceFlag,
         analysis_engine: analysisEngine,
+        images_analyzed: extractedImages.length,
       },
     });
 
