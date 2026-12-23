@@ -194,7 +194,7 @@ async function runGeminiAnalyzer(params: {
 
   try {
     const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -210,7 +210,11 @@ async function runGeminiAnalyzer(params: {
       }
     );
 
-    if (!res.ok) return null;
+    if (!res.ok) {
+    const errText = await res.text();
+    console.error('Gemini API error:', res.status, errText);
+    return null;
+    }
     const data = await res.json();
     const rawText: string = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
     if (!rawText) return null;
