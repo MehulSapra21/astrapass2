@@ -18,7 +18,9 @@ import {
   Loader2,
   CheckCircle2,
   AlertTriangle,
+  ScanFace,
 } from 'lucide-react';
+import type { WatchlistMatch } from '@/lib/watchlist';
 
 interface SessionUser {
   id: string;
@@ -48,6 +50,7 @@ interface EvidenceFile {
   flagged_reason: string;
   ai_summary?: string | null;
   evidence_flag?: 'EVIDENCE' | 'NOT_EVIDENCE' | null;
+  watchlist_matches?: WatchlistMatch[] | null;
   uploaded_at: string;
 }
 
@@ -67,6 +70,10 @@ interface CustodyLog {
   prev_log_hash: string;
   log_hash: string;
   created_at: string;
+}
+
+function hasWatchlistMatch(f: EvidenceFile): boolean {
+  return Array.isArray(f.watchlist_matches) && f.watchlist_matches.length > 0;
 }
 
 function CaseDetailContent() {
@@ -188,10 +195,12 @@ function CaseDetailContent() {
     (1024 * 1024)
   ).toFixed(2);
 
-  const flaggedEvidenceCount = files.filter((f) => f.evidence_flag === 'EVIDENCE').length;
+  const flaggedEvidenceCount = files.filter(
+    (f) => f.evidence_flag === 'EVIDENCE' || hasWatchlistMatch(f)
+  ).length;
   const visibleFiles =
     fileFilter === 'evidence'
-      ? files.filter((f) => f.evidence_flag === 'EVIDENCE')
+      ? files.filter((f) => f.evidence_flag === 'EVIDENCE' || hasWatchlistMatch(f))
       : files;
 
   return (
@@ -410,6 +419,12 @@ function CaseDetailContent() {
                               Not Evidence
                             </span>
                           )}
+                          {hasWatchlistMatch(f) && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-500/20 border border-red-500/50 text-red-300 text-[10px] font-bold uppercase tracking-wide">
+                              <ScanFace className="w-3 h-3" />
+                              Watchlist Match ({f.watchlist_matches!.length})
+                            </span>
+                          )}
                         </div>
                         <p className="text-[11px] text-slate-500 font-mono truncate max-w-xs mt-0.5">
                           {f.original_path}
@@ -424,6 +439,46 @@ function CaseDetailContent() {
                           >
                             {f.ai_summary}
                           </p>
+                        )}
+                        {hasWatchlistMatch(f) && (
+                          <div className="mt-2 space-y-2">
+                            {f.watchlist_matches!.map((m) => (
+                              <div
+                                key={m.personId}
+                                className="flex items-start gap-2.5 p-2 rounded-xl bg-red-950/35 border border-red-500/40"
+                              >
+                                <img
+                                  src={m.photoUrl || `/api/watchlist/${m.personId}/photo`}
+                                  alt={m.fullName}
+                                  className="w-12 h-12 rounded-lg object-cover border border-red-500/40 shrink-0 bg-slate-950"
+                                />
+                                <div className="min-w-0 text-[11px] leading-snug space-y-0.5">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-bold text-red-200">{m.fullName}</span>
+                                    {m.alias && (
+                                      <span className="text-red-300/80">({m.alias})</span>
+                                    )}
+                                    <span className="px-1.5 py-0.5 rounded bg-red-500/20 border border-red-500/40 text-red-200 text-[9px] font-bold uppercase">
+                                      {m.category}
+                                    </span>
+                                    <span className="font-mono text-emerald-300 text-[10px]">
+                                      {m.confidence}% match
+                                    </span>
+                                  </div>
+                                  {m.idNumber && (
+                                    <p className="text-slate-300 font-mono">ID: {m.idNumber}</p>
+                                  )}
+                                  {(m.phone || m.address) && (
+                                    <p className="text-slate-300">
+                                      {[m.phone, m.address].filter(Boolean).join(' · ')}
+                                    </p>
+                                  )}
+                                  {m.notes && <p className="text-slate-400">{m.notes}</p>}
+                                  <p className="text-red-300/90 italic">{m.reason}</p>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
                         )}
                       </td>
                       <td className="py-3 pr-4 text-slate-300 whitespace-nowrap">
