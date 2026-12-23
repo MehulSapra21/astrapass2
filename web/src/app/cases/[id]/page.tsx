@@ -415,7 +415,13 @@ function CaseDetailContent() {
                           {f.original_path}
                         </p>
                         {f.ai_summary && (
-                          <p className="text-xs text-slate-300 mt-1.5 leading-snug">
+                          <p
+                            className={`text-xs mt-1.5 leading-snug ${
+                              f.ai_summary.includes('(AI skipped:')
+                                ? 'text-red-400 bg-red-500/10 border border-red-500/30 rounded-lg px-2 py-1'
+                                : 'text-slate-300'
+                            }`}
+                          >
                             {f.ai_summary}
                           </p>
                         )}
