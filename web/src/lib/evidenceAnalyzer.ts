@@ -1,10 +1,25 @@
 export type EvidenceFlag = 'EVIDENCE' | 'NOT_EVIDENCE';
 
+export interface ExtractedImageInput {
+  mimeType: string;
+  dataBase64: string;
+  source?: string;
+  width?: number;
+  height?: number;
+}
+
 export interface EvidenceAnalysis {
   summary: string;
   evidenceFlag: EvidenceFlag;
-  engine: 'gemini' | 'offline';
+  engine: 'gemini-vision' | 'gemini-text' | 'offline';
 }
+
+const ALLOWED_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+]);
 
 const HIGH_SEVERITY_PATTERNS: { label: string; regex: RegExp }[] = [
   { label: 'credentials/secrets', regex: /\b(password|passwd|secret[\s_-]?key|api[\s_-]?key|private[\s_-]?key|otp|cvv|pin\s*[:=])\b/i },
@@ -20,39 +35,74 @@ const MEDIUM_SEVERITY_PATTERNS: { label: string; regex: RegExp }[] = [
   { label: 'legal/investigation terms', regex: /\b(confidential|classified|suspect|victim|conspiracy|contract|agreement|invoice|receipt|ledger|witness|fake|fraud|scam|illegal|stolen)\b/i },
 ];
 
+const IMAGE_FILENAME_EVIDENCE_REGEX =
+  /(invoice|receipt|bank|transfer|upi|utr|whatsapp|chat|screenshot|passport|aadhaar|aadhar|pan|license|id[_-]?card|cctv|weapon|gun|knife|drug|fraud|fake|forged|contract|ledger|statement|evidence|suspect|password|secret|confidential|threat|ransom)/i;
+
 function cleanOneLine(text: string, maxLen = 155): string {
   const collapsed = text.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
   if (collapsed.length <= maxLen) return collapsed;
   return `${collapsed.slice(0, maxLen - 3).trimEnd()}...`;
 }
 
-function runOfflineAnalyzer(
-  fileName: string,
-  extractedText: string,
-  caseTitle?: string,
-  caseDescription?: string
-): EvidenceAnalysis {
+function runOfflineAnalyzer(params: {
+  fileName: string;
+  extractedText?: string | null;
+  extractedImages: ExtractedImageInput[];
+  caseTitle?: string;
+  caseDescription?: string;
+}): EvidenceAnalysis {
+  const { fileName, extractedText, extractedImages, caseTitle, caseDescription } = params;
+  const text = (extractedText || '').trim();
+  const ext = fileName.includes('.') ? fileName.split('.').pop()?.toUpperCase() || 'FILE' : 'FILE';
+  const imgCount = extractedImages.length;
+
+  // Image-only or scanned PDF without Gemini API key
+  if (text.length < 15 && imgCount > 0) {
+    const first = extractedImages[0];
+    const dims =
+      first.width && first.height ? ` (${first.width}x${first.height})` : '';
+    const isEmbedded = first.source && !first.source.startsWith('image:');
+    const filenameSuspicious = IMAGE_FILENAME_EVIDENCE_REGEX.test(fileName);
+
+    const descriptor = isEmbedded
+      ? `${ext} containing ${imgCount} embedded/scanned image${imgCount > 1 ? 's' : ''}`
+      : `${ext} image${dims}`;
+
+    return {
+      summary: cleanOneLine(
+        filenameSuspicious
+          ? `${descriptor} flagged by filename pattern (configure GEMINI_API_KEY for full visual OCR).`
+          : `${descriptor} archived for visual inspection (configure GEMINI_API_KEY for AI vision triage).`
+      ),
+      evidenceFlag: filenameSuspicious ? 'EVIDENCE' : 'NOT_EVIDENCE',
+      engine: 'offline',
+    };
+  }
+
   const highHits: string[] = [];
   const medHits: string[] = [];
 
   for (const p of HIGH_SEVERITY_PATTERNS) {
-    if (p.regex.test(extractedText)) highHits.push(p.label);
+    if (p.regex.test(text)) highHits.push(p.label);
   }
   for (const p of MEDIUM_SEVERITY_PATTERNS) {
-    if (p.regex.test(extractedText)) medHits.push(p.label);
+    if (p.regex.test(text)) medHits.push(p.label);
   }
 
-  // Also check overlap with meaningful keywords from the case title/description
   const caseContext = `${caseTitle || ''} ${caseDescription || ''}`.toLowerCase();
   const caseKeywords = Array.from(
     new Set(
       caseContext
         .replace(/[^a-z0-9\s]/g, ' ')
         .split(/\s+/)
-        .filter((w) => w.length >= 5 && !['case', 'evidence', 'seized', 'device', 'report', 'files', 'investigation'].includes(w))
+        .filter(
+          (w) =>
+            w.length >= 5 &&
+            !['case', 'evidence', 'seized', 'device', 'report', 'files', 'investigation'].includes(w)
+        )
     )
   );
-  const lowerText = extractedText.toLowerCase();
+  const lowerText = text.toLowerCase();
   const caseMatches = caseKeywords.filter((kw) => lowerText.includes(kw));
 
   const isEvidence =
@@ -61,22 +111,22 @@ function runOfflineAnalyzer(
     (medHits.length >= 1 && caseMatches.length >= 1) ||
     caseMatches.length >= 2;
 
-  const lines = extractedText
+  const lines = text
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l.length >= 4);
 
-  const preview = cleanOneLine(lines.slice(0, 2).join(' — ') || extractedText, 105);
-  const ext = fileName.includes('.') ? fileName.split('.').pop()?.toUpperCase() : 'DOC';
+  const preview = cleanOneLine(lines.slice(0, 2).join(' — ') || text, 95);
+  const imgSuffix = imgCount > 0 ? ` (+${imgCount} embedded img)` : '';
 
   let summary: string;
   if (isEvidence) {
     const tags = [...highHits, ...medHits].slice(0, 2).join(' & ');
     summary = tags
-      ? cleanOneLine(`${ext} contains ${tags}: "${preview}"`)
-      : cleanOneLine(`${ext} matches case context: "${preview}"`);
+      ? cleanOneLine(`${ext}${imgSuffix} contains ${tags}: "${preview}"`)
+      : cleanOneLine(`${ext}${imgSuffix} matches case context: "${preview}"`);
   } else {
-    summary = cleanOneLine(`${ext} document with routine content: "${preview}"`);
+    summary = cleanOneLine(`${ext}${imgSuffix} with routine content: "${preview}"`);
   }
 
   return {
@@ -86,35 +136,61 @@ function runOfflineAnalyzer(
   };
 }
 
-async function runGeminiAnalyzer(
-  apiKey: string,
-  fileName: string,
-  extractedText: string,
-  caseTitle?: string,
-  caseDescription?: string
-): Promise<EvidenceAnalysis | null> {
+async function runGeminiAnalyzer(params: {
+  apiKey: string;
+  fileName: string;
+  extractedText?: string | null;
+  extractedImages: ExtractedImageInput[];
+  caseTitle?: string;
+  caseDescription?: string;
+}): Promise<EvidenceAnalysis | null> {
+  const { apiKey, fileName, extractedText, extractedImages, caseTitle, caseDescription } = params;
+  const text = (extractedText || '').trim();
+  const hasImages = extractedImages.length > 0;
+
+  const contentNote =
+    text && hasImages
+      ? `This file contains BOTH extracted text AND ${extractedImages.length} embedded image(s). Inspect both carefully.`
+      : hasImages
+      ? `Inspect the ${extractedImages.length} attached image(s) visually, including reading any text, receipts, screenshots, chats, IDs, or objects shown.`
+      : 'Inspect the extracted document text below.';
+
   const prompt = [
-    'You are a digital forensics triage assistant reviewing a seized document.',
+    'You are a digital forensics triage assistant reviewing a seized file.',
     `Case Title: ${caseTitle || 'Digital Evidence Investigation'}`,
     caseDescription ? `Case Context: ${caseDescription}` : '',
     `File Name: ${fileName}`,
+    contentNote,
     '',
-    'Analyze the document text below and respond ONLY with a JSON object matching this exact schema:',
-    '{"summary": "<1 concise sentence under 140 chars describing what is inside>", "evidence_flag": "EVIDENCE" | "NOT_EVIDENCE"}',
+    'Respond ONLY with a JSON object matching this exact schema:',
+    '{"summary": "<1 concise sentence under 145 chars describing what is visible or written inside>", "evidence_flag": "EVIDENCE" | "NOT_EVIDENCE"}',
     '',
     'Rules:',
-    '- Mark "EVIDENCE" if the document contains financial transfers/ledgers, credentials/passwords, threats/extortion, suspicious communications, system/access logs, contracts/invoices, forged items, illegal activity, or facts relevant to the case.',
-    '- Mark "NOT_EVIDENCE" if it is clearly benign/unrelated (personal notes, recipes, blank templates, study notes, generic manuals).',
+    '- Mark "EVIDENCE" if the text OR any image contains financial transfers/invoices/ledgers, bank/UPI screenshots, chat logs, credentials/passwords, ID documents, threats/extortion, weapons/contraband, suspicious logs, contracts, forged items, or anything relevant to the case.',
+    '- Mark "NOT_EVIDENCE" if it is clearly benign/unrelated (memes, scenery/wallpapers, casual unrelated photos, blank templates, generic notes).',
     '- Summary must be strictly 1 line with no markdown or line breaks.',
-    '',
-    '--- DOCUMENT TEXT ---',
-    extractedText.slice(0, 3500),
+    text ? `\n--- EXTRACTED TEXT ---\n${text.slice(0, 3500)}` : '',
   ]
     .filter(Boolean)
     .join('\n');
 
+  const parts: Array<
+    { text: string } | { inline_data: { mime_type: string; data: string } }
+  > = [{ text: prompt }];
+
+  for (const img of extractedImages.slice(0, 3)) {
+    if (ALLOWED_IMAGE_MIMES.has(img.mimeType) && img.dataBase64) {
+      parts.push({
+        inline_data: {
+          mime_type: img.mimeType,
+          data: img.dataBase64,
+        },
+      });
+    }
+  }
+
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 12000);
+  const timeout = setTimeout(() => controller.abort(), 20000);
 
   try {
     const res = await fetch(
@@ -124,10 +200,10 @@ async function runGeminiAnalyzer(
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
+          contents: [{ parts }],
           generationConfig: {
             temperature: 0.1,
-            maxOutputTokens: 200,
+            maxOutputTokens: 220,
             responseMimeType: 'application/json',
           },
         }),
@@ -136,8 +212,7 @@ async function runGeminiAnalyzer(
 
     if (!res.ok) return null;
     const data = await res.json();
-    const rawText: string =
-      data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    const rawText: string = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
     if (!rawText) return null;
 
     const cleanedJson = rawText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
@@ -156,7 +231,7 @@ async function runGeminiAnalyzer(
     return {
       summary: cleanOneLine(parsed.summary, 155),
       evidenceFlag: flag,
-      engine: 'gemini',
+      engine: hasImages ? 'gemini-vision' : 'gemini-text',
     };
   } catch {
     return null;
@@ -165,28 +240,42 @@ async function runGeminiAnalyzer(
   }
 }
 
-export async function analyzeEvidenceText(params: {
+export async function analyzeEvidenceContent(params: {
   fileName: string;
-  extractedText: string;
+  extractedText?: string | null;
+  extractedImages?: ExtractedImageInput[];
   caseTitle?: string;
   caseDescription?: string;
 }): Promise<EvidenceAnalysis> {
+  const cleanImages = (params.extractedImages || [])
+    .filter(
+      (img) =>
+        img &&
+        typeof img.dataBase64 === 'string' &&
+        img.dataBase64.length > 0 &&
+        img.dataBase64.length <= 1_500_000 &&
+        ALLOWED_IMAGE_MIMES.has(img.mimeType)
+    )
+    .slice(0, 3);
+
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (apiKey) {
-    const geminiResult = await runGeminiAnalyzer(
+    const geminiResult = await runGeminiAnalyzer({
       apiKey,
-      params.fileName,
-      params.extractedText,
-      params.caseTitle,
-      params.caseDescription
-    );
+      fileName: params.fileName,
+      extractedText: params.extractedText,
+      extractedImages: cleanImages,
+      caseTitle: params.caseTitle,
+      caseDescription: params.caseDescription,
+    });
     if (geminiResult) return geminiResult;
   }
 
-  return runOfflineAnalyzer(
-    params.fileName,
-    params.extractedText,
-    params.caseTitle,
-    params.caseDescription
-  );
+  return runOfflineAnalyzer({
+    fileName: params.fileName,
+    extractedText: params.extractedText,
+    extractedImages: cleanImages,
+    caseTitle: params.caseTitle,
+    caseDescription: params.caseDescription,
+  });
 }

@@ -1,24 +1,41 @@
-import io
-import os
-import sys
-import socket
+import base64
 import hashlib
+import io
 import mimetypes
+import os
+import socket
 import string
-import zipfile
+import sys
 import xml.etree.ElementTree as ET
+import zipfile
 import requests
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+try:
+    from pypdf import PdfReader
+except ImportError:
+    PdfReader = None
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
 
 # Supabase Free Tier max single object size is 50 MB; keep a safe 45 MB cap per file
 MAX_FILE_SIZE_BYTES = 45 * 1024 * 1024
 MAX_EXTRACTED_CHARS = 4000
+MAX_IMAGES_PER_FILE = 3
+MAX_IMAGE_DIM = 1024
+MIN_EMBEDDED_IMAGE_BYTES = 4096  # Ignore tiny icons/bullets/tracking pixels
 
 PLAIN_TEXT_EXTS = {
     ".txt", ".md", ".csv", ".tsv", ".log", ".json", ".xml",
     ".yaml", ".yml", ".ini", ".cfg", ".sql", ".html", ".htm",
 }
-DOC_EXTS = PLAIN_TEXT_EXTS | {".docx", ".xlsx", ".pdf"}
+DOC_EXTS = PLAIN_TEXT_EXTS | {".docx", ".xlsx", ".pptx", ".pdf"}
+IMAGE_EXTS = {
+    ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".jfif",
+}
 
 
 def should_flag_file(file_path: str, file_size: int) -> tuple[bool, str]:
@@ -39,21 +56,117 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def extract_docx_text(data: bytes) -> str:
+def normalize_image_for_ai(raw_bytes: bytes, source_label: str) -> dict | None:
+    """
+    Converts any image (PNG/JPG/WEBP/BMP/GIF/TIFF/CMYK/RGBA) in-memory into a
+    compact <=1024px JPEG preview for Gemini Vision so uploads stay fast and
+    well below Vercel's 4.5 MB payload limit. Never writes to disk.
+    """
+    if not raw_bytes:
+        return None
+
+    if Image is not None:
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                orig_w, orig_h = img.size
+                # Skip tiny decorative strips or icons
+                if orig_w < 32 or orig_h < 32:
+                    return None
+
+                if getattr(img, "is_animated", False):
+                    img.seek(0)
+
+                if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                    rgba = img.convert("RGBA")
+                    bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                    bg.paste(rgba, mask=rgba.split()[-1])
+                    rgb = bg
+                else:
+                    rgb = img.convert("RGB")
+
+                resampling = getattr(Image, "Resampling", Image).LANCZOS
+                rgb.thumbnail((MAX_IMAGE_DIM, MAX_IMAGE_DIM), resampling)
+
+                out = io.BytesIO()
+                rgb.save(out, format="JPEG", quality=72, optimize=True)
+                jpeg_bytes = out.getvalue()
+
+                return {
+                    "mimeType": "image/jpeg",
+                    "dataBase64": base64.b64encode(jpeg_bytes).decode("ascii"),
+                    "source": source_label,
+                    "width": orig_w,
+                    "height": orig_h,
+                }
+        except Exception:
+            return None
+
+    # Fallback if Pillow is unavailable: pass through small JPEG/PNG/WEBP directly
+    if len(raw_bytes) <= 800_000:
+        if raw_bytes.startswith(b"\xff\xd8\xff"):
+            mime = "image/jpeg"
+        elif raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            mime = "image/png"
+        elif raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+            mime = "image/webp"
+        else:
+            return None
+        return {
+            "mimeType": mime,
+            "dataBase64": base64.b64encode(raw_bytes).decode("ascii"),
+            "source": source_label,
+        }
+
+    return None
+
+
+def extract_zip_media_images(zf: zipfile.ZipFile, media_prefix: str) -> list[dict]:
+    """Extracts up to MAX_IMAGES_PER_FILE largest embedded images from Office ZIP archives."""
+    candidates: list[tuple[int, str]] = []
+    for info in zf.infolist():
+        name_lower = info.filename.lower()
+        if not name_lower.startswith(media_prefix):
+            continue
+        ext = os.path.splitext(name_lower)[1]
+        if ext in IMAGE_EXTS and info.file_size >= MIN_EMBEDDED_IMAGE_BYTES:
+            candidates.append((info.file_size, info.filename))
+
+    # Prioritize largest embedded images (photos/scans over small logos)
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    images: list[dict] = []
+    for _, member_name in candidates:
+        if len(images) >= MAX_IMAGES_PER_FILE:
+            break
+        try:
+            raw = zf.read(member_name)
+            norm = normalize_image_for_ai(raw, f"embedded:{os.path.basename(member_name)}")
+            if norm:
+                images.append(norm)
+        except Exception:
+            continue
+    return images
+
+
+def extract_docx_content(data: bytes) -> tuple[str, list[dict]]:
+    text = ""
+    images: list[dict] = []
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        if "word/document.xml" not in zf.namelist():
-            return ""
-        root = ET.fromstring(zf.read("word/document.xml"))
-    paragraphs = []
-    for p in root.iter():
-        if p.tag.endswith("}p"):
-            chunks = [n.text for n in p.iter() if n.tag.endswith("}t") and n.text]
-            if chunks:
-                paragraphs.append("".join(chunks))
-    return "\n".join(paragraphs)
+        if "word/document.xml" in zf.namelist():
+            root = ET.fromstring(zf.read("word/document.xml"))
+            paragraphs = []
+            for p in root.iter():
+                if p.tag.endswith("}p"):
+                    chunks = [n.text for n in p.iter() if n.tag.endswith("}t") and n.text]
+                    if chunks:
+                        paragraphs.append("".join(chunks))
+            text = "\n".join(paragraphs)
+        images = extract_zip_media_images(zf, "word/media/")
+    return text, images
 
 
-def extract_xlsx_text(data: bytes) -> str:
+def extract_xlsx_content(data: bytes) -> tuple[str, list[dict]]:
+    lines: list[str] = []
+    images: list[dict] = []
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         names = zf.namelist()
         shared_strings: list[str] = []
@@ -67,7 +180,6 @@ def extract_xlsx_text(data: bytes) -> str:
         sheet_names = sorted(
             n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
         )
-        lines: list[str] = []
         for sname in sheet_names[:5]:
             s_root = ET.fromstring(zf.read(sname))
             for row in s_root.iter():
@@ -95,73 +207,129 @@ def extract_xlsx_text(data: bytes) -> str:
                     lines.append(" | ".join(vals))
                 if len(lines) >= 80:
                     break
-    return "\n".join(lines)
+        images = extract_zip_media_images(zf, "xl/media/")
+    return "\n".join(lines), images
 
 
-def extract_pdf_text(data: bytes) -> str | None:
-    try:
-        from pypdf import PdfReader
-    except ImportError:
-        return None
+def extract_pptx_content(data: bytes) -> tuple[str, list[dict]]:
+    lines: list[str] = []
+    images: list[dict] = []
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        slide_names = sorted(
+            n for n in zf.namelist() if n.startswith("ppt/slides/slide") and n.endswith(".xml")
+        )
+        for sname in slide_names[:15]:
+            root = ET.fromstring(zf.read(sname))
+            chunks = [n.text.strip() for n in root.iter() if n.tag.endswith("}t") and n.text and n.text.strip()]
+            if chunks:
+                lines.append(" ".join(chunks))
+        images = extract_zip_media_images(zf, "ppt/media/")
+    return "\n".join(lines), images
+
+
+def extract_pdf_content(data: bytes) -> tuple[str | None, list[dict]]:
+    if PdfReader is None:
+        return None, []
 
     try:
         reader = PdfReader(io.BytesIO(data))
         if reader.is_encrypted:
-            return None
-        chunks: list[str] = []
-        for page in reader.pages[:15]:
-            page_text = page.extract_text() or ""
-            if page_text.strip():
-                chunks.append(page_text.strip())
-            if sum(len(c) for c in chunks) >= MAX_EXTRACTED_CHARS:
+            return None, []
+
+        text_chunks: list[str] = []
+        raw_candidates: list[tuple[int, str, bytes]] = []
+
+        for page_idx, page in enumerate(reader.pages[:10], start=1):
+            try:
+                page_text = (page.extract_text() or "").strip()
+                if page_text and sum(len(c) for c in text_chunks) < MAX_EXTRACTED_CHARS:
+                    text_chunks.append(page_text)
+            except Exception:
+                pass
+
+            try:
+                for img_idx, img_obj in enumerate(page.images, start=1):
+                    try:
+                        img_data = img_obj.data
+                        if img_data and len(img_data) >= MIN_EMBEDDED_IMAGE_BYTES:
+                            raw_candidates.append(
+                                (len(img_data), f"pdf_p{page_idx}_img{img_idx}", img_data)
+                            )
+                    except Exception:
+                        continue
+            except Exception:
+                continue
+
+        combined_text = "\n".join(text_chunks).strip()
+        if sum(ch.isalnum() for ch in combined_text) < 15:
+            combined_text = None
+
+        raw_candidates.sort(key=lambda x: x[0], reverse=True)
+        images: list[dict] = []
+        for _, label, raw in raw_candidates:
+            if len(images) >= MAX_IMAGES_PER_FILE:
                 break
-        combined = "\n".join(chunks).strip()
-        # Handle image-only / scanned PDFs cleanly (no selectable text)
-        alnum_count = sum(ch.isalnum() for ch in combined)
-        if alnum_count < 15:
-            return None
-        return combined
+            norm = normalize_image_for_ai(raw, label)
+            if norm:
+                images.append(norm)
+
+        return combined_text, images
     except Exception:
-        return None
+        return None, []
 
 
-def extract_document_text(filename: str, plaintext: bytes) -> tuple[str | None, str]:
+def extract_analyzable_content(filename: str, plaintext: bytes) -> tuple[str | None, list[dict], str]:
     """
-    Extracts readable text in-memory ONLY for text/word/excel/pdf files.
-    Returns (extracted_text_or_None, status_tag).
-    Images, videos, binaries, and image-only PDFs return (None, ...) so they
-    upload cleanly with no description and remain downloadable on the Court side.
+    Extracts readable text and/or compact visual previews in-memory ONLY for:
+      - Standalone image files (.png, .jpg, .jpeg, .webp, .bmp, .gif, .tif, .tiff)
+      - Text / Word / Excel / PowerPoint / PDF files (including embedded images & scanned PDFs)
+    All other files (videos, executables, archives, binaries) return (None, [], 'NON_ANALYZED').
     """
     ext = os.path.splitext(filename)[1].lower()
+
+    # 1. Standalone image files
+    if ext in IMAGE_EXTS:
+        preview = normalize_image_for_ai(plaintext, f"image:{filename}")
+        if preview:
+            return None, [preview], "IMAGE"
+        return None, [], "IMAGE_SKIP"
+
+    # 2. Documents (text + embedded images)
     if ext not in DOC_EXTS:
-        return None, "NON_DOC"
+        return None, [], "NON_ANALYZED"
 
     try:
         raw_text: str | None = None
+        images: list[dict] = []
+
         if ext in PLAIN_TEXT_EXTS:
-            # Skip binary files masquerading with text extensions
             if b"\x00" in plaintext[:4096]:
-                return None, "BINARY_SKIP"
+                return None, [], "BINARY_SKIP"
             raw_text = plaintext[:65536].decode("utf-8", errors="ignore")
         elif ext == ".docx":
-            raw_text = extract_docx_text(plaintext)
+            raw_text, images = extract_docx_content(plaintext)
         elif ext == ".xlsx":
-            raw_text = extract_xlsx_text(plaintext)
+            raw_text, images = extract_xlsx_content(plaintext)
+        elif ext == ".pptx":
+            raw_text, images = extract_pptx_content(plaintext)
         elif ext == ".pdf":
-            raw_text = extract_pdf_text(plaintext)
-            if raw_text is None:
-                return None, "IMAGE_ONLY_PDF"
+            raw_text, images = extract_pdf_content(plaintext)
 
-        if not raw_text:
-            return None, "EMPTY_DOC"
+        cleaned_text: str | None = None
+        if raw_text:
+            collapsed = "\n".join(line.strip() for line in raw_text.splitlines() if line.strip())
+            if sum(ch.isalnum() for ch in collapsed) >= 15:
+                cleaned_text = collapsed[:MAX_EXTRACTED_CHARS]
 
-        cleaned = "\n".join(line.strip() for line in raw_text.splitlines() if line.strip())
-        if sum(ch.isalnum() for ch in cleaned) < 15:
-            return None, "EMPTY_DOC"
-
-        return cleaned[:MAX_EXTRACTED_CHARS], "TEXT_EXTRACTED"
+        if cleaned_text and images:
+            return cleaned_text, images, "DOC_TEXT_AND_IMAGES"
+        if cleaned_text:
+            return cleaned_text, [], "DOC_TEXT"
+        if images:
+            return None, images, "DOC_IMAGES_ONLY"
+        return None, [], "EMPTY_DOC"
     except Exception:
-        return None, "EXTRACT_SKIP"
+        return None, [], "EXTRACT_SKIP"
 
 
 def main():
@@ -169,9 +337,11 @@ def main():
     print("  ASTRAPASS FORENSIC COLLECTOR  |  WRITE-BLOCKED READ-ONLY MODE")
     print("=" * 64)
 
-    default_url = "http://localhost:3000"
+    default_url = "https://astrapass2.vercel.app"
     server_url = input(f"\n[1] Vault Server URL [{default_url}]: ").strip() or default_url
     server_url = server_url.rstrip("/")
+    if not server_url.startswith(("http://", "https://")):
+        server_url = f"https://{server_url}"
 
     pairing_code = input("[2] Enter 6-Digit Case Pairing Code: ").strip()
     if not pairing_code:
@@ -264,8 +434,10 @@ def main():
                 with open(full_path, "rb") as f:
                     plaintext = f.read()
 
-                # 2. Extract text in memory ONLY for text/word/excel/searchable PDFs
-                extracted_text, extract_tag = extract_document_text(filename, plaintext)
+                # 2. Extract text &/or visual previews in memory (docs + images + embedded images)
+                extracted_text, extracted_images, extract_tag = extract_analyzable_content(
+                    filename, plaintext
+                )
 
                 # 3. Hash plaintext BEFORE encryption
                 plain_hash = sha256_bytes(plaintext)
@@ -301,7 +473,7 @@ def main():
                 if not put_res.ok:
                     raise RuntimeError(f"Storage upload failed ({put_res.status_code})")
 
-                # 7. Register cryptographic hashes + trigger AI triage if document text exists
+                # 7. Register cryptographic hashes + trigger AI triage if text or images extracted
                 mime_type, _ = mimetypes.guess_type(full_path)
                 reg_res = requests.post(
                     f"{server_url}/api/collector/register-file",
@@ -318,8 +490,9 @@ def main():
                         "storagePath": url_data["storagePath"],
                         "flaggedReason": reason,
                         "extractedText": extracted_text,
+                        "extractedImages": extracted_images,
                     },
-                    timeout=45,
+                    timeout=60,
                 )
                 if not reg_res.ok:
                     raise RuntimeError(reg_res.json().get("error", "Metadata registration failed"))
@@ -331,9 +504,8 @@ def main():
                 uploaded_count += 1
                 total_bytes += file_size
                 if flag:
-                    print(f"  [SEALED | {flag}] {filename} ({file_size / 1024:.1f} KB) -> {summary}")
-                elif extract_tag == "IMAGE_ONLY_PDF":
-                    print(f"  [SEALED | IMAGE-PDF] {filename} ({file_size / 1024:.1f} KB) | SHA256: {plain_hash[:12]}...")
+                    img_note = f" [{len(extracted_images)} img]" if extracted_images else ""
+                    print(f"  [SEALED | {flag}{img_note}] {filename} ({file_size / 1024:.1f} KB) -> {summary}")
                 else:
                     print(f"  [SEALED] {filename} ({file_size / 1024:.1f} KB) | SHA256: {plain_hash[:12]}...")
 
