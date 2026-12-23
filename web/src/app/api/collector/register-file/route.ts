@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { verifyCollectorToken } from '@/lib/auth';
 import { supabaseAdmin } from '@/lib/supabase';
 import { appendCustodyLog } from '@/lib/custody';
+import { analyzeEvidenceText } from '@/lib/evidenceAnalyzer';
 
 export async function POST(request: Request) {
   const auth = await verifyCollectorToken(request.headers.get('authorization'));
@@ -9,6 +10,32 @@ export async function POST(request: Request) {
 
   try {
     const body = await request.json();
+
+    let aiSummary: string | null = null;
+    let evidenceFlag: 'EVIDENCE' | 'NOT_EVIDENCE' | null = null;
+    let analysisEngine: string | null = null;
+
+    const extractedText =
+      typeof body.extractedText === 'string' ? body.extractedText.trim() : '';
+
+    if (extractedText.length >= 15) {
+      const { data: caseRow } = await supabaseAdmin
+        .from('cases')
+        .select('title, description')
+        .eq('id', auth.caseId)
+        .maybeSingle();
+
+      const analysis = await analyzeEvidenceText({
+        fileName: String(body.fileName || 'document'),
+        extractedText,
+        caseTitle: caseRow?.title || undefined,
+        caseDescription: caseRow?.description || undefined,
+      });
+
+      aiSummary = analysis.summary;
+      evidenceFlag = analysis.evidenceFlag;
+      analysisEngine = analysis.engine;
+    }
 
     const { data: fileRow, error } = await supabaseAdmin
       .from('evidence_files')
@@ -25,6 +52,8 @@ export async function POST(request: Request) {
         storage_path: body.storagePath,
         flagged_reason: body.flaggedReason || 'FULL_DRIVE_CAPTURE',
         tamper_verified: true,
+        ai_summary: aiSummary,
+        evidence_flag: evidenceFlag,
       })
       .select()
       .single();
@@ -33,7 +62,7 @@ export async function POST(request: Request) {
 
     await appendCustodyLog({
       caseId: auth.caseId,
-      actorName: 'CrimeScene-EXE',
+      actorName: 'Forensic-Collector-EXE',
       actorRole: 'collector',
       action: 'EVIDENCE_SEALED_AND_UPLOADED',
       details: {
@@ -42,6 +71,8 @@ export async function POST(request: Request) {
         file_size: body.fileSize,
         sha256_plaintext: body.sha256Plaintext,
         flagged_reason: body.flaggedReason,
+        evidence_flag: evidenceFlag,
+        analysis_engine: analysisEngine,
       },
     });
 

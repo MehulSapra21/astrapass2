@@ -17,6 +17,7 @@ import {
   Clock,
   Loader2,
   CheckCircle2,
+  AlertTriangle,
 } from 'lucide-react';
 
 interface SessionUser {
@@ -45,6 +46,8 @@ interface EvidenceFile {
   sha256_ciphertext: string;
   tamper_verified: boolean;
   flagged_reason: string;
+  ai_summary?: string | null;
+  evidence_flag?: 'EVIDENCE' | 'NOT_EVIDENCE' | null;
   uploaded_at: string;
 }
 
@@ -78,6 +81,7 @@ function CaseDetailContent() {
   const [logs, setLogs] = useState<CustodyLog[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [fileFilter, setFileFilter] = useState<'all' | 'evidence'>('all');
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const loadDetail = useCallback(async () => {
@@ -104,7 +108,6 @@ function CaseDetailContent() {
       });
   }, [router, loadDetail]);
 
-  // Live refresh every 4 seconds
   useEffect(() => {
     if (!user) return;
     const t = setInterval(loadDetail, 4000);
@@ -142,7 +145,7 @@ function CaseDetailContent() {
       setBanner({
         type: data.intact ? 'ok' : 'err',
         text: data.intact
-          ? `Integrity Audit PASSED: All ${data.totalChecked} encrypted files match their crime-scene SHA-256 fingerprints.`
+          ? `Integrity Audit PASSED: All ${data.totalChecked} encrypted files match their SHA-256 fingerprints.`
           : `TAMPER ALERT! ${data.tamperedCount} file(s) failed SHA-256 verification: ${data.tamperedFiles.join(', ')}`,
       });
       await loadDetail();
@@ -184,6 +187,12 @@ function CaseDetailContent() {
     files.reduce((acc, f) => acc + Number(f.file_size), 0) /
     (1024 * 1024)
   ).toFixed(2);
+
+  const flaggedEvidenceCount = files.filter((f) => f.evidence_flag === 'EVIDENCE').length;
+  const visibleFiles =
+    fileFilter === 'evidence'
+      ? files.filter((f) => f.evidence_flag === 'EVIDENCE')
+      : files;
 
   return (
     <main className="min-h-screen bg-slate-950 text-slate-100 pb-16">
@@ -324,50 +333,100 @@ function CaseDetailContent() {
 
         {/* Evidence Files Table */}
         <section className="p-6 rounded-2xl bg-slate-900 border border-slate-800">
-          <div className="flex items-center justify-between mb-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
             <h2 className="font-bold text-base flex items-center gap-2">
               <FileText className="w-4 h-4 text-emerald-400" />
               Seized Evidence Files ({files.length} files · {totalMB} MB)
             </h2>
-            {(caseRow.status === 'OPEN' || caseRow.status === 'SEIZING') && (
-              <span className="text-xs font-mono text-emerald-300 bg-slate-950 px-3 py-1 rounded-lg border border-slate-800">
-                Pairing Code: {caseRow.pairing_code}
-              </span>
-            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              {files.length > 0 && (
+                <div className="inline-flex p-0.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setFileFilter('all')}
+                    className={`px-2.5 py-1 rounded-md font-semibold transition ${
+                      fileFilter === 'all'
+                        ? 'bg-slate-800 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    All ({files.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFileFilter('evidence')}
+                    className={`px-2.5 py-1 rounded-md font-semibold transition ${
+                      fileFilter === 'evidence'
+                        ? 'bg-amber-500/20 text-amber-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Flagged Evidence ({flaggedEvidenceCount})
+                  </button>
+                </div>
+              )}
+
+              {(caseRow.status === 'OPEN' || caseRow.status === 'SEIZING') && (
+                <span className="text-xs font-mono text-emerald-300 bg-slate-950 px-3 py-1 rounded-lg border border-slate-800">
+                  Pairing Code: {caseRow.pairing_code}
+                </span>
+              )}
+            </div>
           </div>
 
-          {files.length === 0 ? (
+          {visibleFiles.length === 0 ? (
             <p className="text-sm text-slate-500 py-8 text-center">
-              Waiting for Crime-Scene Collector `.exe` to upload encrypted evidence...
+              {files.length === 0
+                ? 'Waiting for Forensic Collector `.exe` to upload encrypted evidence...'
+                : 'No documents flagged as evidence yet.'}
             </p>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-slate-800 text-slate-400 uppercase">
                   <tr>
-                    <th className="py-2.5 pr-4">File & Original Path</th>
+                    <th className="py-2.5 pr-4">File & Document Triage</th>
                     <th className="py-2.5 pr-4">Size</th>
-                    <th className="py-2.5 pr-4">Crime-Scene SHA-256</th>
+                    <th className="py-2.5 pr-4">SHA-256</th>
                     <th className="py-2.5 pr-4">Integrity</th>
                     <th className="py-2.5 text-right">Court Access</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70">
-                  {files.map((f) => (
-                    <tr key={f.id} className="hover:bg-slate-800/30">
-                      <td className="py-3 pr-4">
-                        <p className="font-semibold text-slate-200">{f.file_name}</p>
-                        <p className="text-[11px] text-slate-500 font-mono truncate max-w-xs">
+                  {visibleFiles.map((f) => (
+                    <tr key={f.id} className="hover:bg-slate-800/30 align-top">
+                      <td className="py-3 pr-4 max-w-md">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="font-semibold text-slate-200">{f.file_name}</p>
+                          {f.evidence_flag === 'EVIDENCE' && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[10px] font-bold uppercase tracking-wide">
+                              <AlertTriangle className="w-3 h-3" />
+                              Usable as Evidence
+                            </span>
+                          )}
+                          {f.evidence_flag === 'NOT_EVIDENCE' && (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-slate-400 text-[10px] font-semibold uppercase tracking-wide">
+                              Not Evidence
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-500 font-mono truncate max-w-xs mt-0.5">
                           {f.original_path}
                         </p>
+                        {f.ai_summary && (
+                          <p className="text-xs text-slate-300 mt-1.5 leading-snug">
+                            {f.ai_summary}
+                          </p>
+                        )}
                       </td>
-                      <td className="py-3 pr-4 text-slate-300">
+                      <td className="py-3 pr-4 text-slate-300 whitespace-nowrap">
                         {(Number(f.file_size) / 1024).toFixed(1)} KB
                       </td>
-                      <td className="py-3 pr-4 font-mono text-slate-400">
+                      <td className="py-3 pr-4 font-mono text-slate-400 whitespace-nowrap">
                         {f.sha256_plaintext.slice(0, 16)}...
                       </td>
-                      <td className="py-3 pr-4">
+                      <td className="py-3 pr-4 whitespace-nowrap">
                         {f.tamper_verified ? (
                           <span className="inline-flex items-center gap-1 text-emerald-400 font-semibold">
                             <ShieldCheck className="w-3.5 h-3.5" /> Verified
@@ -378,7 +437,7 @@ function CaseDetailContent() {
                           </span>
                         )}
                       </td>
-                      <td className="py-3 text-right">
+                      <td className="py-3 text-right whitespace-nowrap">
                         {isUnlocked ? (
                           <a
                             href={`/api/cases/${caseRow.id}/files/${f.id}/download`}

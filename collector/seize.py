@@ -1,22 +1,28 @@
+import io
 import os
 import sys
 import socket
 import hashlib
 import mimetypes
 import string
+import zipfile
+import xml.etree.ElementTree as ET
 import requests
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 # Supabase Free Tier max single object size is 50 MB; keep a safe 45 MB cap per file
 MAX_FILE_SIZE_BYTES = 45 * 1024 * 1024
+MAX_EXTRACTED_CHARS = 4000
+
+PLAIN_TEXT_EXTS = {
+    ".txt", ".md", ".csv", ".tsv", ".log", ".json", ".xml",
+    ".yaml", ".yml", ".ini", ".cfg", ".sql", ".html", ".htm",
+}
+DOC_EXTS = PLAIN_TEXT_EXTS | {".docx", ".xlsx", ".pdf"}
 
 
 def should_flag_file(file_path: str, file_size: int) -> tuple[bool, str]:
-    """
-    PLUGGABLE EVIDENCE FILTER HOOK
-    Currently flags every readable file for full-drive capture.
-    Later, add AI classification / keyword / extension rules right here.
-    """
+    """Full-drive forensic capture hook."""
     return True, "FULL_DRIVE_CAPTURE"
 
 
@@ -33,9 +39,134 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def extract_docx_text(data: bytes) -> str:
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        if "word/document.xml" not in zf.namelist():
+            return ""
+        root = ET.fromstring(zf.read("word/document.xml"))
+    paragraphs = []
+    for p in root.iter():
+        if p.tag.endswith("}p"):
+            chunks = [n.text for n in p.iter() if n.tag.endswith("}t") and n.text]
+            if chunks:
+                paragraphs.append("".join(chunks))
+    return "\n".join(paragraphs)
+
+
+def extract_xlsx_text(data: bytes) -> str:
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        names = zf.namelist()
+        shared_strings: list[str] = []
+        if "xl/sharedStrings.xml" in names:
+            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in ss_root.iter():
+                if si.tag.endswith("}si"):
+                    txt = "".join(t.text for t in si.iter() if t.tag.endswith("}t") and t.text)
+                    shared_strings.append(txt)
+
+        sheet_names = sorted(
+            n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+        )
+        lines: list[str] = []
+        for sname in sheet_names[:5]:
+            s_root = ET.fromstring(zf.read(sname))
+            for row in s_root.iter():
+                if not row.tag.endswith("}row"):
+                    continue
+                vals: list[str] = []
+                for c in row:
+                    if not c.tag.endswith("}c"):
+                        continue
+                    ctype = c.attrib.get("t", "")
+                    if ctype == "inlineStr":
+                        txt = "".join(t.text for t in c.iter() if t.tag.endswith("}t") and t.text)
+                        if txt:
+                            vals.append(txt)
+                    else:
+                        v_node = next((ch for ch in c if ch.tag.endswith("}v")), None)
+                        if v_node is not None and v_node.text is not None:
+                            if ctype == "s":
+                                idx = int(v_node.text)
+                                if 0 <= idx < len(shared_strings):
+                                    vals.append(shared_strings[idx])
+                            else:
+                                vals.append(v_node.text)
+                if vals:
+                    lines.append(" | ".join(vals))
+                if len(lines) >= 80:
+                    break
+    return "\n".join(lines)
+
+
+def extract_pdf_text(data: bytes) -> str | None:
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        return None
+
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        if reader.is_encrypted:
+            return None
+        chunks: list[str] = []
+        for page in reader.pages[:15]:
+            page_text = page.extract_text() or ""
+            if page_text.strip():
+                chunks.append(page_text.strip())
+            if sum(len(c) for c in chunks) >= MAX_EXTRACTED_CHARS:
+                break
+        combined = "\n".join(chunks).strip()
+        # Handle image-only / scanned PDFs cleanly (no selectable text)
+        alnum_count = sum(ch.isalnum() for ch in combined)
+        if alnum_count < 15:
+            return None
+        return combined
+    except Exception:
+        return None
+
+
+def extract_document_text(filename: str, plaintext: bytes) -> tuple[str | None, str]:
+    """
+    Extracts readable text in-memory ONLY for text/word/excel/pdf files.
+    Returns (extracted_text_or_None, status_tag).
+    Images, videos, binaries, and image-only PDFs return (None, ...) so they
+    upload cleanly with no description and remain downloadable on the Court side.
+    """
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in DOC_EXTS:
+        return None, "NON_DOC"
+
+    try:
+        raw_text: str | None = None
+        if ext in PLAIN_TEXT_EXTS:
+            # Skip binary files masquerading with text extensions
+            if b"\x00" in plaintext[:4096]:
+                return None, "BINARY_SKIP"
+            raw_text = plaintext[:65536].decode("utf-8", errors="ignore")
+        elif ext == ".docx":
+            raw_text = extract_docx_text(plaintext)
+        elif ext == ".xlsx":
+            raw_text = extract_xlsx_text(plaintext)
+        elif ext == ".pdf":
+            raw_text = extract_pdf_text(plaintext)
+            if raw_text is None:
+                return None, "IMAGE_ONLY_PDF"
+
+        if not raw_text:
+            return None, "EMPTY_DOC"
+
+        cleaned = "\n".join(line.strip() for line in raw_text.splitlines() if line.strip())
+        if sum(ch.isalnum() for ch in cleaned) < 15:
+            return None, "EMPTY_DOC"
+
+        return cleaned[:MAX_EXTRACTED_CHARS], "TEXT_EXTRACTED"
+    except Exception:
+        return None, "EXTRACT_SKIP"
+
+
 def main():
     print("=" * 64)
-    print("   ASTRAPASS FORENSIC COLLECTOR  |  ZERO-TRUST EVIDENCE SEIZURE")
+    print("  ASTRAPASS FORENSIC COLLECTOR  |  WRITE-BLOCKED READ-ONLY MODE")
     print("=" * 64)
 
     default_url = "http://localhost:3000"
@@ -106,7 +237,6 @@ def main():
     total_bytes = 0
 
     for root, dirs, files in os.walk(target_path):
-        # Skip Windows system/hidden folders if scanning a full drive root
         dirs[:] = [
             d for d in dirs
             if d not in ("System Volume Information", "$RECYCLE.BIN", "Windows", "Program Files")
@@ -134,17 +264,20 @@ def main():
                 with open(full_path, "rb") as f:
                     plaintext = f.read()
 
-                # 2. Hash plaintext BEFORE encryption
+                # 2. Extract text in memory ONLY for text/word/excel/searchable PDFs
+                extracted_text, extract_tag = extract_document_text(filename, plaintext)
+
+                # 3. Hash plaintext BEFORE encryption
                 plain_hash = sha256_bytes(plaintext)
 
-                # 3. Encrypt with AES-256-GCM (96-bit random IV)
+                # 4. Encrypt with AES-256-GCM (96-bit random IV)
                 iv = os.urandom(12)
                 encrypted_bundle = aesgcm.encrypt(iv, plaintext, None)
                 ciphertext = encrypted_bundle[:-16]
                 auth_tag = encrypted_bundle[-16:]
                 cipher_hash = sha256_bytes(ciphertext)
 
-                # 4. Request Signed Upload URL from vault server
+                # 5. Request Signed Upload URL from vault server
                 url_res = requests.post(
                     f"{server_url}/api/collector/upload-url",
                     headers=headers,
@@ -155,7 +288,7 @@ def main():
                 if not url_res.ok:
                     raise RuntimeError(url_data.get("error", "Signed URL request failed"))
 
-                # 5. Stream encrypted bytes directly to Supabase Storage
+                # 6. Stream encrypted bytes directly to Supabase Storage
                 put_res = requests.put(
                     url_data["signedUrl"],
                     data=ciphertext,
@@ -168,7 +301,7 @@ def main():
                 if not put_res.ok:
                     raise RuntimeError(f"Storage upload failed ({put_res.status_code})")
 
-                # 6. Register cryptographic hashes & custody metadata
+                # 7. Register cryptographic hashes + trigger AI triage if document text exists
                 mime_type, _ = mimetypes.guess_type(full_path)
                 reg_res = requests.post(
                     f"{server_url}/api/collector/register-file",
@@ -184,21 +317,30 @@ def main():
                         "authTagHex": auth_tag.hex(),
                         "storagePath": url_data["storagePath"],
                         "flaggedReason": reason,
+                        "extractedText": extracted_text,
                     },
-                    timeout=20,
+                    timeout=45,
                 )
                 if not reg_res.ok:
                     raise RuntimeError(reg_res.json().get("error", "Metadata registration failed"))
 
+                reg_data = reg_res.json().get("file", {})
+                flag = reg_data.get("evidence_flag")
+                summary = reg_data.get("ai_summary")
+
                 uploaded_count += 1
                 total_bytes += file_size
-                print(f"  [SEALED] {filename} ({file_size / 1024:.1f} KB) | SHA256: {plain_hash[:12]}...")
+                if flag:
+                    print(f"  [SEALED | {flag}] {filename} ({file_size / 1024:.1f} KB) -> {summary}")
+                elif extract_tag == "IMAGE_ONLY_PDF":
+                    print(f"  [SEALED | IMAGE-PDF] {filename} ({file_size / 1024:.1f} KB) | SHA256: {plain_hash[:12]}...")
+                else:
+                    print(f"  [SEALED] {filename} ({file_size / 1024:.1f} KB) | SHA256: {plain_hash[:12]}...")
 
             except Exception as e:
                 print(f"  [ERR]  {filename}: {e}")
                 skipped_count += 1
 
-    # 7. Seal the case and route directly to Court
     print("\n[*] Finalizing chain-of-custody ledger and routing directly to Court...")
     requests.post(
         f"{server_url}/api/collector/complete",
