@@ -1,3 +1,5 @@
+import type { WatchlistCandidate, WatchlistMatch } from './watchlist';
+
 export type EvidenceFlag = 'EVIDENCE' | 'NOT_EVIDENCE';
 
 export interface ExtractedImageInput {
@@ -12,6 +14,7 @@ export interface EvidenceAnalysis {
   summary: string;
   evidenceFlag: EvidenceFlag;
   engine: 'gemini-vision' | 'gemini-text' | 'offline';
+  watchlistMatches: WatchlistMatch[];
 }
 
 const ALLOWED_IMAGE_MIMES = new Set([
@@ -22,6 +25,8 @@ const ALLOWED_IMAGE_MIMES = new Set([
 ]);
 
 const GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const WATCHLIST_BATCH_SIZE = 6;
+const MIN_MATCH_CONFIDENCE = 60;
 
 const HIGH_SEVERITY_PATTERNS: { label: string; regex: RegExp }[] = [
   {
@@ -70,6 +75,141 @@ function cleanOneLine(text: string, maxLen = 155): string {
   return `${collapsed.slice(0, maxLen - 3).trimEnd()}...`;
 }
 
+function extractResponseText(data: unknown): string {
+  const parts = (
+    data as {
+      candidates?: Array<{
+        content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+      }>;
+    }
+  )?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts) || parts.length === 0) return '';
+
+  const nonThought = parts
+    .filter((p) => !p.thought && typeof p.text === 'string')
+    .map((p) => p.text as string)
+    .join('')
+    .trim();
+
+  if (nonThought) return nonThought;
+  return typeof parts[0]?.text === 'string' ? parts[0].text.trim() : '';
+}
+
+async function postGeminiJson(
+  apiKey: string,
+  parts: Array<{ text: string } | { inline_data: { mime_type: string; data: string } }>,
+  maxOutputTokens: number
+): Promise<{ ok: true; rawText: string } | { ok: false; reason: string }> {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 20000);
+
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          contents: [{ parts }],
+          generationConfig: {
+            temperature: 0.1,
+            maxOutputTokens,
+            responseMimeType: 'application/json',
+          },
+        }),
+      });
+
+      if (!res.ok) {
+        const errText = await res.text();
+        console.error(`Gemini API error (attempt ${attempt + 1}):`, res.status, errText);
+        // Retry once on transient high-demand 503
+        if (res.status === 503 && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 1200));
+          continue;
+        }
+        return {
+          ok: false,
+          reason: `HTTP ${res.status}: ${errText.slice(0, 140)}`,
+        };
+      }
+
+      const data = await res.json();
+      const rawText = extractResponseText(data);
+      if (!rawText) {
+        const typed = data as {
+          candidates?: Array<{ finishReason?: string }>;
+          promptFeedback?: { blockReason?: string };
+        };
+        const finish = typed?.candidates?.[0]?.finishReason || 'none';
+        const block = typed?.promptFeedback?.blockReason || 'none';
+        console.error('Gemini empty response:', JSON.stringify(data).slice(0, 500));
+        return {
+          ok: false,
+          reason: `Empty text (finish=${finish}, block=${block})`,
+        };
+      }
+
+      return { ok: true, rawText };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error('Gemini fetch failed:', err);
+      return { ok: false, reason: `Error: ${msg}` };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  return { ok: false, reason: 'HTTP 503: Temporary high demand' };
+}
+
+function normalizeMatchedPeople(
+  rawMatches: unknown,
+  candidateMap: Map<string, WatchlistCandidate>
+): WatchlistMatch[] {
+  if (!Array.isArray(rawMatches)) return [];
+
+  const deduped = new Map<string, WatchlistMatch>();
+  for (const entry of rawMatches) {
+    if (!entry || typeof entry !== 'object') continue;
+    const item = entry as { id?: unknown; confidence?: unknown; reason?: unknown };
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    const candidate = candidateMap.get(id);
+    if (!candidate) continue;
+
+    const confNum = Number(item.confidence);
+    const confidence = Number.isFinite(confNum)
+      ? Math.max(0, Math.min(100, Math.round(confNum)))
+      : 0;
+    if (confidence < MIN_MATCH_CONFIDENCE) continue;
+
+    const existing = deduped.get(id);
+    if (!existing || confidence > existing.confidence) {
+      deduped.set(id, {
+        personId: candidate.id,
+        fullName: candidate.full_name,
+        alias: candidate.alias,
+        category: candidate.category,
+        idNumber: candidate.id_number,
+        phone: candidate.phone,
+        address: candidate.address,
+        notes: candidate.notes,
+        confidence,
+        reason: cleanOneLine(
+          typeof item.reason === 'string' && item.reason.trim()
+            ? item.reason
+            : 'Visual facial similarity detected.',
+          120
+        ),
+        photoUrl: `/api/watchlist/${candidate.id}/photo`,
+      });
+    }
+  }
+
+  return Array.from(deduped.values()).sort((a, b) => b.confidence - a.confidence);
+}
+
 function runOfflineAnalyzer(params: {
   fileName: string;
   extractedText?: string | null;
@@ -90,7 +230,6 @@ function runOfflineAnalyzer(params: {
   const ext = fileName.includes('.') ? fileName.split('.').pop()?.toUpperCase() || 'FILE' : 'FILE';
   const imgCount = extractedImages.length;
 
-  // Image-only or scanned PDF fallback
   if (text.length < 15 && imgCount > 0) {
     const first = extractedImages[0];
     const dims = first.width && first.height ? ` (${first.width}x${first.height})` : '';
@@ -111,6 +250,7 @@ function runOfflineAnalyzer(params: {
       ),
       evidenceFlag: filenameSuspicious ? 'EVIDENCE' : 'NOT_EVIDENCE',
       engine: 'offline',
+      watchlistMatches: [],
     };
   }
 
@@ -168,53 +308,18 @@ function runOfflineAnalyzer(params: {
     summary,
     evidenceFlag: isEvidence ? 'EVIDENCE' : 'NOT_EVIDENCE',
     engine: 'offline',
+    watchlistMatches: [],
   };
 }
 
-async function runGeminiAnalyzer(params: {
-  apiKey: string;
-  fileName: string;
-  extractedText?: string | null;
-  extractedImages: ExtractedImageInput[];
-  caseTitle?: string;
-  caseDescription?: string;
-}): Promise<{ analysis: EvidenceAnalysis | null; reason: string }> {
-  const { apiKey, fileName, extractedText, extractedImages, caseTitle, caseDescription } = params;
-  const text = (extractedText || '').trim();
-  const hasImages = extractedImages.length > 0;
-
-  const contentNote =
-    text && hasImages
-      ? `This file contains BOTH extracted text AND ${extractedImages.length} embedded image(s). Inspect both carefully.`
-      : hasImages
-      ? `Inspect the ${extractedImages.length} attached image(s) visually, including reading any text, receipts, screenshots, chats, IDs, or objects shown.`
-      : 'Inspect the extracted document text below.';
-
-  const prompt = [
-    'You are a digital forensics triage assistant reviewing a seized file.',
-    `Case Title: ${caseTitle || 'Digital Evidence Investigation'}`,
-    caseDescription ? `Case Context: ${caseDescription}` : '',
-    `File Name: ${fileName}`,
-    contentNote,
-    '',
-    'Respond ONLY with a JSON object matching this exact schema:',
-    '{"summary": "<1 concise sentence under 145 chars describing what is visible or written inside>", "evidence_flag": "EVIDENCE" | "NOT_EVIDENCE"}',
-    '',
-    'Rules:',
-    '- Mark "EVIDENCE" if the text OR any image contains financial transfers/invoices/ledgers, bank/UPI screenshots, chat logs, credentials/passwords, ID documents, threats/extortion, weapons/contraband, suspicious logs, contracts, forged items, or anything relevant to the case.',
-    '- Mark "NOT_EVIDENCE" if it is clearly benign/unrelated (memes, scenery/wallpapers, casual unrelated photos, blank templates, generic notes).',
-    '- Summary must be strictly 1 line with no markdown or line breaks.',
-    text ? `\n--- EXTRACTED TEXT ---\n${text.slice(0, 3500)}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
-
-  const parts: Array<
-    { text: string } | { inline_data: { mime_type: string; data: string } }
-  > = [{ text: prompt }];
-
-  for (const img of extractedImages.slice(0, 3)) {
+function appendLabeledImages(
+  parts: Array<{ text: string } | { inline_data: { mime_type: string; data: string } }>,
+  seizedImages: ExtractedImageInput[],
+  watchlistBatch: WatchlistCandidate[]
+) {
+  seizedImages.slice(0, 3).forEach((img, idx) => {
     if (ALLOWED_IMAGE_MIMES.has(img.mimeType) && img.dataBase64) {
+      parts.push({ text: `[SEIZED_IMAGE_${idx + 1}]` });
       parts.push({
         inline_data: {
           mime_type: img.mimeType,
@@ -222,89 +327,180 @@ async function runGeminiAnalyzer(params: {
         },
       });
     }
+  });
+
+  for (const person of watchlistBatch) {
+    if (ALLOWED_IMAGE_MIMES.has(person.photoMimeType) && person.photoBase64) {
+      parts.push({
+        text: `[WATCHLIST_REFERENCE id="${person.id}" name="${person.full_name}" category="${person.category}"]`,
+      });
+      parts.push({
+        inline_data: {
+          mime_type: person.photoMimeType,
+          data: person.photoBase64,
+        },
+      });
+    }
+  }
+}
+
+async function runGeminiAnalyzer(params: {
+  apiKey: string;
+  fileName: string;
+  extractedText?: string | null;
+  extractedImages: ExtractedImageInput[];
+  watchlistCandidates: WatchlistCandidate[];
+  caseTitle?: string;
+  caseDescription?: string;
+}): Promise<{ analysis: EvidenceAnalysis | null; reason: string }> {
+  const {
+    apiKey,
+    fileName,
+    extractedText,
+    extractedImages,
+    watchlistCandidates,
+    caseTitle,
+    caseDescription,
+  } = params;
+
+  const text = (extractedText || '').trim();
+  const hasImages = extractedImages.length > 0;
+  const checkWatchlist = hasImages && watchlistCandidates.length > 0;
+  const candidateMap = new Map(watchlistCandidates.map((c) => [c.id, c]));
+
+  const firstBatch = checkWatchlist ? watchlistCandidates.slice(0, WATCHLIST_BATCH_SIZE) : [];
+  const extraBatches: WatchlistCandidate[][] = [];
+  if (checkWatchlist && watchlistCandidates.length > WATCHLIST_BATCH_SIZE) {
+    for (let i = WATCHLIST_BATCH_SIZE; i < watchlistCandidates.length; i += WATCHLIST_BATCH_SIZE) {
+      extraBatches.push(watchlistCandidates.slice(i, i + WATCHLIST_BATCH_SIZE));
+    }
   }
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 20000);
+  const contentNote =
+    text && hasImages
+      ? `This file contains BOTH extracted text AND ${extractedImages.length} embedded image(s). Inspect both carefully.`
+      : hasImages
+      ? `Inspect the ${extractedImages.length} SEIZED_IMAGE attachment(s) visually, including reading any text, receipts, screenshots, chats, IDs, faces, or objects shown.`
+      : 'Inspect the extracted document text below.';
 
+  const watchlistInstructions = checkWatchlist
+    ? [
+        '',
+        'WATCHLIST FACE CHECK:',
+        'Compare every visible human face in the SEIZED_IMAGE attachment(s) against every labeled WATCHLIST_REFERENCE photo.',
+        'Include a person in "matched_people" ONLY if facial features clearly look like the same individual (confidence >= 60). Ignore generic resemblance or blurry background silhouettes.',
+        'If there is no match, return "matched_people": [].',
+        `Schema: {"summary": "<1 concise sentence under 145 chars>", "evidence_flag": "EVIDENCE" | "NOT_EVIDENCE", "matched_people": [{"id": "<exact WATCHLIST_REFERENCE id>", "confidence": 0-100, "reason": "<brief visual comparison note>"}]}`,
+      ]
+    : [
+        '',
+        'Respond ONLY with a JSON object matching this exact schema:',
+        '{"summary": "<1 concise sentence under 145 chars describing what is visible or written inside>", "evidence_flag": "EVIDENCE" | "NOT_EVIDENCE"}',
+      ];
+
+  const prompt = [
+    'You are a digital forensics triage assistant reviewing a seized file.',
+    `Case Title: ${caseTitle || 'Digital Evidence Investigation'}`,
+    caseDescription ? `Case Context: ${caseDescription}` : '',
+    `File Name: ${fileName}`,
+    contentNote,
+    ...watchlistInstructions,
+    '',
+    'Rules:',
+    '- Mark "EVIDENCE" if the text OR any image contains financial transfers/invoices/ledgers, bank/UPI screenshots, chat logs, credentials/passwords, ID documents, threats/extortion, weapons/contraband, suspicious logs, contracts, forged items, any matched watchlist person, or anything relevant to the case.',
+    '- Mark "NOT_EVIDENCE" if it is clearly benign/unrelated (memes, scenery/wallpapers, casual unrelated photos, blank templates, generic notes) and no watchlist person matches.',
+    '- Summary must be strictly 1 line with no markdown or line breaks.',
+    text ? `\n--- EXTRACTED TEXT ---\n${text.slice(0, 3500)}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const parts: Array<{ text: string } | { inline_data: { mime_type: string; data: string } }> = [
+    { text: prompt },
+  ];
+  if (hasImages) {
+    appendLabeledImages(parts, extractedImages, firstBatch);
+  }
+
+  const primaryRes = await postGeminiJson(apiKey, parts, checkWatchlist ? 450 : 250);
+  if (!primaryRes.ok) {
+    return { analysis: null, reason: primaryRes.reason };
+  }
+
+  let parsed: {
+    summary?: string;
+    evidence_flag?: string;
+    matched_people?: unknown;
+  };
   try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          contents: [{ parts }],
-          generationConfig: {
-            temperature: 0.1,
-            maxOutputTokens: 220,
-            responseMimeType: 'application/json',
-          },
-        }),
-      }
-    );
-
-    if (!res.ok) {
-      const errText = await res.text();
-      console.error('Gemini API error:', res.status, errText);
-      return {
-        analysis: null,
-        reason: `HTTP ${res.status}: ${errText.slice(0, 140)}`,
-      };
-    }
-
-    const data = await res.json();
-    const rawText: string = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    if (!rawText) {
-      const finish = data?.candidates?.[0]?.finishReason || 'none';
-      const block = data?.promptFeedback?.blockReason || 'none';
-      console.error('Gemini empty response:', JSON.stringify(data).slice(0, 500));
-      return {
-        analysis: null,
-        reason: `Empty text (finish=${finish}, block=${block})`,
-      };
-    }
-
-    const cleanedJson = rawText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
-    const parsed = JSON.parse(cleanedJson) as {
-      summary?: string;
-      evidence_flag?: string;
-    };
-
-    if (!parsed.summary || typeof parsed.summary !== 'string') {
-      return {
-        analysis: null,
-        reason: `Bad JSON: ${rawText.slice(0, 120)}`,
-      };
-    }
-
-    const flag: EvidenceFlag =
-      String(parsed.evidence_flag).toUpperCase() === 'EVIDENCE'
-        ? 'EVIDENCE'
-        : 'NOT_EVIDENCE';
-
-    return {
-      analysis: {
-        summary: cleanOneLine(parsed.summary, 155),
-        evidenceFlag: flag,
-        engine: hasImages ? 'gemini-vision' : 'gemini-text',
-      },
-      reason: 'ok',
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error('Gemini fetch failed:', err);
-    return { analysis: null, reason: `Error: ${msg}` };
-  } finally {
-    clearTimeout(timeout);
+    const cleanedJson = primaryRes.rawText
+      .replace(/^```json\s*/i, '')
+      .replace(/```$/i, '')
+      .trim();
+    parsed = JSON.parse(cleanedJson);
+  } catch {
+    return { analysis: null, reason: `Bad JSON: ${primaryRes.rawText.slice(0, 120)}` };
   }
+
+  if (!parsed.summary || typeof parsed.summary !== 'string') {
+    return { analysis: null, reason: `Bad JSON: ${primaryRes.rawText.slice(0, 120)}` };
+  }
+
+  const combinedRawMatches: unknown[] = Array.isArray(parsed.matched_people)
+    ? [...parsed.matched_people]
+    : [];
+
+  // Check additional watchlist batches if more than WATCHLIST_BATCH_SIZE people exist
+  for (const batch of extraBatches) {
+    const batchPrompt = [
+      'Compare every visible human face in the SEIZED_IMAGE attachment(s) against every labeled WATCHLIST_REFERENCE photo.',
+      'Respond ONLY with JSON: {"matched_people": [{"id": "<exact WATCHLIST_REFERENCE id>", "confidence": 0-100, "reason": "<brief visual comparison note>"}]}',
+      'Return an empty array if nobody clearly matches (confidence >= 60).',
+    ].join('\n');
+    const batchParts: Array<
+      { text: string } | { inline_data: { mime_type: string; data: string } }
+    > = [{ text: batchPrompt }];
+    appendLabeledImages(batchParts, extractedImages, batch);
+
+    const batchRes = await postGeminiJson(apiKey, batchParts, 300);
+    if (!batchRes.ok) continue;
+    try {
+      const cleaned = batchRes.rawText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+      const batchParsed = JSON.parse(cleaned) as { matched_people?: unknown };
+      if (Array.isArray(batchParsed.matched_people)) {
+        combinedRawMatches.push(...batchParsed.matched_people);
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  const watchlistMatches = checkWatchlist
+    ? normalizeMatchedPeople(combinedRawMatches, candidateMap)
+    : [];
+
+  const flag: EvidenceFlag =
+    watchlistMatches.length > 0 ||
+    String(parsed.evidence_flag).toUpperCase() === 'EVIDENCE'
+      ? 'EVIDENCE'
+      : 'NOT_EVIDENCE';
+
+  return {
+    analysis: {
+      summary: cleanOneLine(parsed.summary, 155),
+      evidenceFlag: flag,
+      engine: hasImages ? 'gemini-vision' : 'gemini-text',
+      watchlistMatches,
+    },
+    reason: 'ok',
+  };
 }
 
 export async function analyzeEvidenceContent(params: {
   fileName: string;
   extractedText?: string | null;
   extractedImages?: ExtractedImageInput[];
+  watchlistCandidates?: WatchlistCandidate[];
   caseTitle?: string;
   caseDescription?: string;
 }): Promise<EvidenceAnalysis> {
@@ -328,6 +524,7 @@ export async function analyzeEvidenceContent(params: {
       fileName: params.fileName,
       extractedText: params.extractedText,
       extractedImages: cleanImages,
+      watchlistCandidates: params.watchlistCandidates || [],
       caseTitle: params.caseTitle,
       caseDescription: params.caseDescription,
     });

@@ -6,6 +6,52 @@ import {
   analyzeEvidenceContent,
   type ExtractedImageInput,
 } from '@/lib/evidenceAnalyzer';
+import type { WatchlistCandidate, WatchlistMatch } from '@/lib/watchlist';
+
+async function loadWatchlistCandidates(): Promise<WatchlistCandidate[]> {
+  try {
+    const { data: rows, error } = await supabaseAdmin
+      .from('watchlist_persons')
+      .select(
+        'id, full_name, alias, category, id_number, phone, address, notes, photo_storage_path, photo_mime_type'
+      )
+      .order('created_at', { ascending: false })
+      .limit(12);
+
+    if (error || !rows || rows.length === 0) return [];
+
+    const loaded = await Promise.all(
+      rows.map(async (row) => {
+        try {
+          const { data: blob, error: dlErr } = await supabaseAdmin.storage
+            .from('evidence-vault')
+            .download(row.photo_storage_path);
+          if (dlErr || !blob) return null;
+
+          const buf = Buffer.from(await blob.arrayBuffer());
+          return {
+            id: row.id as string,
+            full_name: row.full_name as string,
+            alias: (row.alias as string | null) ?? null,
+            category: (row.category as string) || 'Suspect',
+            id_number: (row.id_number as string | null) ?? null,
+            phone: (row.phone as string | null) ?? null,
+            address: (row.address as string | null) ?? null,
+            notes: (row.notes as string | null) ?? null,
+            photoMimeType: (row.photo_mime_type as string) || 'image/jpeg',
+            photoBase64: buf.toString('base64'),
+          } satisfies WatchlistCandidate;
+        } catch {
+          return null;
+        }
+      })
+    );
+
+    return loaded.filter((c): c is WatchlistCandidate => c !== null);
+  } catch {
+    return [];
+  }
+}
 
 export async function POST(request: Request) {
   const auth = await verifyCollectorToken(request.headers.get('authorization'));
@@ -17,6 +63,7 @@ export async function POST(request: Request) {
     let aiSummary: string | null = null;
     let evidenceFlag: 'EVIDENCE' | 'NOT_EVIDENCE' | null = null;
     let analysisEngine: string | null = null;
+    let watchlistMatches: WatchlistMatch[] = [];
 
     const extractedText =
       typeof body.extractedText === 'string' ? body.extractedText.trim() : '';
@@ -35,16 +82,20 @@ export async function POST(request: Request) {
       : [];
 
     if (extractedText.length >= 15 || extractedImages.length > 0) {
-      const { data: caseRow } = await supabaseAdmin
-        .from('cases')
-        .select('title, description')
-        .eq('id', auth.caseId)
-        .maybeSingle();
+      const [{ data: caseRow }, watchlistCandidates] = await Promise.all([
+        supabaseAdmin
+          .from('cases')
+          .select('title, description')
+          .eq('id', auth.caseId)
+          .maybeSingle(),
+        extractedImages.length > 0 ? loadWatchlistCandidates() : Promise.resolve([]),
+      ]);
 
       const analysis = await analyzeEvidenceContent({
         fileName: String(body.fileName || 'file'),
         extractedText: extractedText.length >= 15 ? extractedText : null,
         extractedImages,
+        watchlistCandidates,
         caseTitle: caseRow?.title || undefined,
         caseDescription: caseRow?.description || undefined,
       });
@@ -52,6 +103,7 @@ export async function POST(request: Request) {
       aiSummary = analysis.summary;
       evidenceFlag = analysis.evidenceFlag;
       analysisEngine = analysis.engine;
+      watchlistMatches = analysis.watchlistMatches;
     }
 
     const { data: fileRow, error } = await supabaseAdmin
@@ -71,6 +123,7 @@ export async function POST(request: Request) {
         tamper_verified: true,
         ai_summary: aiSummary,
         evidence_flag: evidenceFlag,
+        watchlist_matches: watchlistMatches.length > 0 ? watchlistMatches : null,
       })
       .select()
       .single();
@@ -91,8 +144,27 @@ export async function POST(request: Request) {
         evidence_flag: evidenceFlag,
         analysis_engine: analysisEngine,
         images_analyzed: extractedImages.length,
+        watchlist_match_count: watchlistMatches.length,
       },
     });
+
+    if (watchlistMatches.length > 0) {
+      await appendCustodyLog({
+        caseId: auth.caseId,
+        actorName: 'AstraPass-Vision-Triage',
+        actorRole: 'system',
+        action: 'WATCHLIST_PERSON_MATCHED',
+        details: {
+          file_name: body.fileName,
+          matches: watchlistMatches.map((m) => ({
+            person_id: m.personId,
+            full_name: m.fullName,
+            category: m.category,
+            confidence: m.confidence,
+          })),
+        },
+      });
+    }
 
     return NextResponse.json({ file: fileRow }, { status: 201 });
   } catch (err: unknown) {
