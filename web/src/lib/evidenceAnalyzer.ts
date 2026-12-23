@@ -21,18 +21,44 @@ const ALLOWED_IMAGE_MIMES = new Set([
   'image/gif',
 ]);
 
+const GEMINI_MODEL = 'gemini-3.5-flash-lite';
+
 const HIGH_SEVERITY_PATTERNS: { label: string; regex: RegExp }[] = [
-  { label: 'credentials/secrets', regex: /\b(password|passwd|secret[\s_-]?key|api[\s_-]?key|private[\s_-]?key|otp|cvv|pin\s*[:=])\b/i },
-  { label: 'financial fraud/bribery', regex: /\b(bribe|kickback|launder|shell\s+company|offshore|hawala|embezzle|forged|fake\s+invoice|black\s+money)\b/i },
-  { label: 'threats/extortion', regex: /\b(blackmail|extort|ransom|threaten|kill|murder|weapon|explosive|kidnap|destroy\s+evidence|cover\s+up|delete\s+all\s+logs)\b/i },
-  { label: 'cyber intrusion', regex: /\b(exploit|backdoor|keylogger|trojan|malware|phishing|sql\s*injection|unauthorized\s+access|data\s+breach|exfiltrat|ddos)\b/i },
+  {
+    label: 'credentials/secrets',
+    regex: /\b(password|passwd|secret[\s_-]?key|api[\s_-]?key|private[\s_-]?key|otp|cvv|pin\s*[:=])\b/i,
+  },
+  {
+    label: 'financial fraud/bribery',
+    regex: /\b(bribe|kickback|launder|shell\s+company|offshore|hawala|embezzle|forged|fake\s+invoice|black\s+money)\b/i,
+  },
+  {
+    label: 'threats/extortion',
+    regex: /\b(blackmail|extort|ransom|threaten|kill|murder|weapon|explosive|kidnap|destroy\s+evidence|cover\s+up|delete\s+all\s+logs)\b/i,
+  },
+  {
+    label: 'cyber intrusion',
+    regex: /\b(exploit|backdoor|keylogger|trojan|malware|phishing|sql\s*injection|unauthorized\s+access|data\s+breach|exfiltrat|ddos)\b/i,
+  },
 ];
 
 const MEDIUM_SEVERITY_PATTERNS: { label: string; regex: RegExp }[] = [
-  { label: 'bank/transfer records', regex: /\b(account\s*(no|number|#)|ifsc|swift|iban|utr|wire\s+transfer|upi|neft|rtgs|crypto|bitcoin|usdt|wallet\s+address)\b/i },
-  { label: 'financial amounts', regex: /(\₹|rs\.?|inr|usd|\$)\s?\d[\d,]*(?:\.\d+)?|\b\d[\d,]*\s*(lakhs?|crores?)\b/i },
-  { label: 'access/network logs', regex: /\b(\d{1,3}(?:\.\d{1,3}){3}|failed\s+login|root\s+access|sudo|ssh|admin\s+panel|token|bearer)\b/i },
-  { label: 'legal/investigation terms', regex: /\b(confidential|classified|suspect|victim|conspiracy|contract|agreement|invoice|receipt|ledger|witness|fake|fraud|scam|illegal|stolen)\b/i },
+  {
+    label: 'bank/transfer records',
+    regex: /\b(account\s*(no|number|#)|ifsc|swift|iban|utr|wire\s+transfer|upi|neft|rtgs|crypto|bitcoin|usdt|wallet\s+address)\b/i,
+  },
+  {
+    label: 'financial amounts',
+    regex: /(\₹|rs\.?|inr|usd|\$)\s?\d[\d,]*(?:\.\d+)?|\b\d[\d,]*\s*(lakhs?|crores?)\b/i,
+  },
+  {
+    label: 'access/network logs',
+    regex: /\b(\d{1,3}(?:\.\d{1,3}){3}|failed\s+login|root\s+access|sudo|ssh|admin\s+panel|token|bearer)\b/i,
+  },
+  {
+    label: 'legal/investigation terms',
+    regex: /\b(confidential|classified|suspect|victim|conspiracy|contract|agreement|invoice|receipt|ledger|witness|fake|fraud|scam|illegal|stolen)\b/i,
+  },
 ];
 
 const IMAGE_FILENAME_EVIDENCE_REGEX =
@@ -50,17 +76,24 @@ function runOfflineAnalyzer(params: {
   extractedImages: ExtractedImageInput[];
   caseTitle?: string;
   caseDescription?: string;
+  fallbackReason?: string;
 }): EvidenceAnalysis {
-  const { fileName, extractedText, extractedImages, caseTitle, caseDescription } = params;
+  const {
+    fileName,
+    extractedText,
+    extractedImages,
+    caseTitle,
+    caseDescription,
+    fallbackReason,
+  } = params;
   const text = (extractedText || '').trim();
   const ext = fileName.includes('.') ? fileName.split('.').pop()?.toUpperCase() || 'FILE' : 'FILE';
   const imgCount = extractedImages.length;
 
-  // Image-only or scanned PDF without Gemini API key
+  // Image-only or scanned PDF fallback
   if (text.length < 15 && imgCount > 0) {
     const first = extractedImages[0];
-    const dims =
-      first.width && first.height ? ` (${first.width}x${first.height})` : '';
+    const dims = first.width && first.height ? ` (${first.width}x${first.height})` : '';
     const isEmbedded = first.source && !first.source.startsWith('image:');
     const filenameSuspicious = IMAGE_FILENAME_EVIDENCE_REGEX.test(fileName);
 
@@ -68,11 +101,13 @@ function runOfflineAnalyzer(params: {
       ? `${ext} containing ${imgCount} embedded/scanned image${imgCount > 1 ? 's' : ''}`
       : `${ext} image${dims}`;
 
+    const reasonNote = fallbackReason || 'GEMINI_API_KEY is missing';
     return {
       summary: cleanOneLine(
         filenameSuspicious
-          ? `${descriptor} flagged by filename pattern (configure GEMINI_API_KEY for full visual OCR).`
-          : `${descriptor} archived for visual inspection (configure GEMINI_API_KEY for AI vision triage).`
+          ? `${descriptor} flagged by filename pattern (AI skipped: ${reasonNote}).`
+          : `${descriptor} archived for inspection (AI skipped: ${reasonNote}).`,
+        240
       ),
       evidenceFlag: filenameSuspicious ? 'EVIDENCE' : 'NOT_EVIDENCE',
       engine: 'offline',
@@ -143,7 +178,7 @@ async function runGeminiAnalyzer(params: {
   extractedImages: ExtractedImageInput[];
   caseTitle?: string;
   caseDescription?: string;
-}): Promise<EvidenceAnalysis | null> {
+}): Promise<{ analysis: EvidenceAnalysis | null; reason: string }> {
   const { apiKey, fileName, extractedText, extractedImages, caseTitle, caseDescription } = params;
   const text = (extractedText || '').trim();
   const hasImages = extractedImages.length > 0;
@@ -194,7 +229,7 @@ async function runGeminiAnalyzer(params: {
 
   try {
     const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -211,13 +246,25 @@ async function runGeminiAnalyzer(params: {
     );
 
     if (!res.ok) {
-    const errText = await res.text();
-    console.error('Gemini API error:', res.status, errText);
-    return null;
+      const errText = await res.text();
+      console.error('Gemini API error:', res.status, errText);
+      return {
+        analysis: null,
+        reason: `HTTP ${res.status}: ${errText.slice(0, 140)}`,
+      };
     }
+
     const data = await res.json();
     const rawText: string = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    if (!rawText) return null;
+    if (!rawText) {
+      const finish = data?.candidates?.[0]?.finishReason || 'none';
+      const block = data?.promptFeedback?.blockReason || 'none';
+      console.error('Gemini empty response:', JSON.stringify(data).slice(0, 500));
+      return {
+        analysis: null,
+        reason: `Empty text (finish=${finish}, block=${block})`,
+      };
+    }
 
     const cleanedJson = rawText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
     const parsed = JSON.parse(cleanedJson) as {
@@ -225,7 +272,12 @@ async function runGeminiAnalyzer(params: {
       evidence_flag?: string;
     };
 
-    if (!parsed.summary || typeof parsed.summary !== 'string') return null;
+    if (!parsed.summary || typeof parsed.summary !== 'string') {
+      return {
+        analysis: null,
+        reason: `Bad JSON: ${rawText.slice(0, 120)}`,
+      };
+    }
 
     const flag: EvidenceFlag =
       String(parsed.evidence_flag).toUpperCase() === 'EVIDENCE'
@@ -233,12 +285,17 @@ async function runGeminiAnalyzer(params: {
         : 'NOT_EVIDENCE';
 
     return {
-      summary: cleanOneLine(parsed.summary, 155),
-      evidenceFlag: flag,
-      engine: hasImages ? 'gemini-vision' : 'gemini-text',
+      analysis: {
+        summary: cleanOneLine(parsed.summary, 155),
+        evidenceFlag: flag,
+        engine: hasImages ? 'gemini-vision' : 'gemini-text',
+      },
+      reason: 'ok',
     };
-  } catch {
-    return null;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error('Gemini fetch failed:', err);
+    return { analysis: null, reason: `Error: ${msg}` };
   } finally {
     clearTimeout(timeout);
   }
@@ -263,8 +320,10 @@ export async function analyzeEvidenceContent(params: {
     .slice(0, 3);
 
   const apiKey = process.env.GEMINI_API_KEY?.trim();
+  let fallbackReason = 'GEMINI_API_KEY is empty or missing on server';
+
   if (apiKey) {
-    const geminiResult = await runGeminiAnalyzer({
+    const result = await runGeminiAnalyzer({
       apiKey,
       fileName: params.fileName,
       extractedText: params.extractedText,
@@ -272,7 +331,8 @@ export async function analyzeEvidenceContent(params: {
       caseTitle: params.caseTitle,
       caseDescription: params.caseDescription,
     });
-    if (geminiResult) return geminiResult;
+    if (result.analysis) return result.analysis;
+    fallbackReason = result.reason;
   }
 
   return runOfflineAnalyzer({
@@ -281,5 +341,6 @@ export async function analyzeEvidenceContent(params: {
     extractedImages: cleanImages,
     caseTitle: params.caseTitle,
     caseDescription: params.caseDescription,
+    fallbackReason,
   });
 }
